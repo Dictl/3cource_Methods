@@ -1985,8 +1985,130 @@ EXECUTE FUNCTION check_product_type_routes();
 -- 22. Анализ технологичности и калькуляция
 -- =====================================================
 
--- Анализ технологичности: операции маршрутов изделия и всех его компонентов
-CREATE OR REPLACE FUNCTION find_route_deep(p_id_prod INTEGER)
+-- ROUTE_V9_FUNCTIONS_BEGIN
+ALTER TABLE route_operation
+    ADD COLUMN IF NOT EXISTS setup_time NUMERIC(10,2) NOT NULL DEFAULT 0 CHECK (setup_time >= 0),
+    ADD COLUMN IF NOT EXISTS result_state TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE route_operation_material
+    ADD COLUMN IF NOT EXISTS source_operation_id INTEGER
+        CONSTRAINT fk_route_material_source_operation REFERENCES route_operation(id)
+        DEFERRABLE INITIALLY DEFERRED;
+
+CREATE INDEX IF NOT EXISTS ix_route_material_source_operation
+    ON route_operation_material (source_operation_id) WHERE source_operation_id IS NOT NULL;
+
+CREATE OR REPLACE FUNCTION check_route_material_dependency()
+RETURNS TRIGGER AS $$
+DECLARE
+    v_route INTEGER;
+    v_position INTEGER;
+    v_product INTEGER;
+BEGIN
+    SELECT ro.route_id, ro.position_no, r.product_id
+      INTO v_route, v_position, v_product
+    FROM route_operation ro JOIN route r ON r.id = ro.route_id
+    WHERE ro.id = NEW.route_operation_id;
+
+    IF NEW.source_operation_id IS NULL AND NEW.product_id = v_product THEN
+        RAISE EXCEPTION 'Изделие маршрута можно указать только как результат предыдущей операции'
+            USING ERRCODE = '23514';
+    ELSIF NEW.source_operation_id IS NOT NULL AND (
+        NEW.product_id <> v_product OR NOT EXISTS (
+            SELECT 1 FROM route_operation source
+            WHERE source.id = NEW.source_operation_id
+              AND source.route_id = v_route AND source.position_no < v_position
+        )
+    ) THEN
+        RAISE EXCEPTION 'Источник материала должен быть предыдущей операцией того же маршрута; ресурс — изделием маршрута'
+            USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE TRIGGER trg_check_route_material_dependency
+BEFORE INSERT OR UPDATE OF route_operation_id, product_id, source_operation_id ON route_operation_material
+FOR EACH ROW EXECUTE FUNCTION check_route_material_dependency();
+
+CREATE OR REPLACE FUNCTION check_route_operation_dependency()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM route_operation_material m
+        JOIN route_operation consumer ON consumer.id = m.route_operation_id
+        LEFT JOIN route_operation source ON source.id = m.source_operation_id
+        JOIN route r ON r.id = consumer.route_id
+        WHERE (consumer.id = NEW.id OR source.id = NEW.id)
+          AND CASE WHEN m.source_operation_id IS NULL THEN m.product_id = r.product_id
+                   ELSE source.route_id <> consumer.route_id OR source.position_no >= consumer.position_no
+                        OR m.product_id <> r.product_id END
+    ) THEN
+        RAISE EXCEPTION 'Операцию-источник нельзя расположить после потребляющей операции или в другом маршруте'
+            USING ERRCODE = '23514';
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Проверяются конечные позиции после двухфазной перенумерации операций.
+DROP TRIGGER IF EXISTS trg_check_route_operation_dependency ON route_operation;
+CREATE CONSTRAINT TRIGGER trg_check_route_operation_dependency
+AFTER UPDATE OF position_no, route_id ON route_operation
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION check_route_operation_dependency();
+
+CREATE OR REPLACE FUNCTION reject_production_route_cycle(p_path INTEGER[])
+RETURNS BOOLEAN AS $$
+BEGIN
+    RAISE EXCEPTION 'Цикл производственных зависимостей: %', array_to_string(p_path, ' → ')
+        USING ERRCODE = '23514';
+END;
+$$ LANGUAGE plpgsql IMMUTABLE;
+
+-- Если один компонент указан и в BOM, и во входах операций родителя, маршрут задаёт его производственный объём.
+CREATE OR REPLACE FUNCTION production_route_items(p_id_prod INTEGER, p_q NUMERIC, p_route_no INTEGER)
+RETURNS TABLE (lvl INTEGER, product_id INTEGER, qty NUMERIC, unit_id INTEGER, path INTEGER[],
+               route_id INTEGER, route_no INTEGER, from_route BOOLEAN) AS $$
+    WITH RECURSIVE selected_route AS MATERIALIZED (
+        SELECT DISTINCT ON (r.product_id) r.id, r.product_id, r.route_no
+        FROM route r
+        WHERE r.product_id <> p_id_prod OR p_route_no IS NULL OR r.route_no = p_route_no
+        ORDER BY r.product_id, r.route_no DESC
+    ), items AS (
+        SELECT 0 AS lvl, p.id AS product_id, p_q AS qty, p.unit_id, ARRAY[p.id] AS path,
+               r.id AS route_id, r.route_no, FALSE AS from_route
+        FROM product p LEFT JOIN selected_route r ON r.product_id = p.id WHERE p.id = p_id_prod
+        UNION ALL
+        SELECT i.lvl + 1, d.product_id, i.qty * d.norm, d.unit_id, i.path || d.product_id,
+               r.id, r.route_no, d.from_route
+        FROM items i
+        CROSS JOIN LATERAL (
+            WITH operation_inputs AS (
+                SELECT m.product_id, COALESCE(p.unit_id, m.unit_id) AS unit_id,
+                       SUM(unit_convert(m.quantity / m.per_quantity, m.unit_id, COALESCE(p.unit_id, m.unit_id))) AS norm
+                FROM route_operation ro
+                JOIN route_operation_material m ON m.route_operation_id = ro.id
+                JOIN product p ON p.id = m.product_id
+                WHERE ro.route_id = i.route_id AND m.source_operation_id IS NULL
+                GROUP BY m.product_id, COALESCE(p.unit_id, m.unit_id)
+            )
+            SELECT m.product_id, m.unit_id, m.norm, TRUE AS from_route FROM operation_inputs m
+            UNION ALL
+            SELECT b.component_id, COALESCE(p.unit_id, b.unit_id),
+                   unit_convert(b.quantity / b.per_quantity, b.unit_id, COALESCE(p.unit_id, b.unit_id)), FALSE
+            FROM bom_effective(i.product_id) b JOIN product p ON p.id = b.component_id
+            WHERE NOT EXISTS (SELECT 1 FROM operation_inputs m WHERE m.product_id = b.component_id)
+        ) d
+        LEFT JOIN selected_route r ON r.product_id = d.product_id
+        WHERE CASE WHEN d.product_id = ANY(i.path)
+                   THEN reject_production_route_cycle(i.path || d.product_id) ELSE TRUE END
+    )
+    SELECT i.* FROM items i;
+$$ LANGUAGE sql STABLE;
+
+-- Партия начинается один раз для каждого изделия, даже если оно встречается в нескольких ветках.
+CREATE OR REPLACE FUNCTION find_route_deep(p_id_prod INTEGER, p_q DOUBLE PRECISION, p_route_no INTEGER)
 RETURNS TABLE (
     lvl                INTEGER,
     product_id         INTEGER,
@@ -2005,33 +2127,21 @@ RETURNS TABLE (
     qty                NUMERIC,
     qty_unit           VARCHAR,
     hours              NUMERIC,
-    labor_cost         NUMERIC
+    labor_cost         NUMERIC,
+    setup_time         NUMERIC,
+    result_state       TEXT,
+    operation_id       INTEGER
 ) AS $$
     WITH items AS (
-        SELECT 0 AS lvl, p.id AS product_id, 1::NUMERIC AS qty, p.unit_id AS unit_id,
-               ARRAY[p.id] AS path
-        FROM product p
-        WHERE p.id = p_id_prod
-
-        UNION ALL
-
-        SELECT f.lvl, f.component_id, f.total_quantity, f.total_unit_id, f.path
-        FROM find_bom(p_id_prod) f
-    ),
-    latest AS (
-        SELECT DISTINCT ON (r.product_id) r.id, r.product_id, r.route_no
-        FROM route r
-        ORDER BY r.product_id, r.route_no DESC
-    ),
-    hour_unit AS (
-        SELECT u.id FROM unit u WHERE u.symbol = 'ч'
+        SELECT g.*, ROW_NUMBER() OVER (PARTITION BY g.product_id ORDER BY g.path, g.unit_id) = 1 AS include_setup
+        FROM production_route_items(p_id_prod, p_q::NUMERIC, p_route_no) g
     )
     SELECT
         i.lvl,
         i.product_id,
         p.designation,
         p.name,
-        l.route_no,
+        i.route_no,
         ro.position_no,
         ro.name,
         oc.name,
@@ -2043,23 +2153,59 @@ RETURNS TABLE (
         tu.symbol,
         i.qty,
         qu.symbol,
-        unit_convert(ro.time_norm, ro.time_unit_id, (SELECT h.id FROM hour_unit h)) * i.qty,
-        ROUND(unit_convert(ro.time_norm, ro.time_unit_id, (SELECT h.id FROM hour_unit h))
-              * i.qty * pr.hourly_rate, 2)
+        timing.hours,
+        ROUND(timing.hours * pr.hourly_rate, 2),
+        ro.setup_time,
+        ro.result_state,
+        ro.id
     FROM items i
     JOIN product p              ON p.id = i.product_id
-    JOIN latest l               ON l.product_id = i.product_id
-    JOIN route_operation ro     ON ro.route_id = l.id
+    JOIN route_operation ro     ON ro.route_id = i.route_id
     JOIN operation_class oc     ON oc.id = ro.operation_class_id
     JOIN work_center_group wg   ON wg.id = ro.work_center_group_id
     JOIN profession pr          ON pr.id = ro.profession_id
     JOIN unit tu                ON tu.id = ro.time_unit_id
     LEFT JOIN unit qu           ON qu.id = i.unit_id
+    CROSS JOIN LATERAL (
+        SELECT unit_convert(ro.time_norm * i.qty + CASE WHEN i.include_setup THEN ro.setup_time ELSE 0 END,
+                            ro.time_unit_id, (SELECT u.id FROM unit u WHERE u.symbol = 'ч')) AS hours
+    ) timing
     ORDER BY i.path, ro.position_no;
 $$ LANGUAGE sql STABLE;
 
+CREATE OR REPLACE FUNCTION find_route_deep(p_id_prod INTEGER)
+RETURNS TABLE (
+    lvl INTEGER, product_id INTEGER, designation VARCHAR, product_name TEXT,
+    route_no INTEGER, position_no INTEGER, operation_name TEXT, operation_class TEXT,
+    work_center_group TEXT, profession TEXT, grade INTEGER, hourly_rate NUMERIC,
+    time_norm NUMERIC, time_unit VARCHAR, qty NUMERIC, qty_unit VARCHAR, hours NUMERIC, labor_cost NUMERIC
+) AS $$
+    SELECT r.lvl, r.product_id, r.designation, r.product_name, r.route_no, r.position_no,
+           r.operation_name, r.operation_class, r.work_center_group, r.profession, r.grade,
+           r.hourly_rate, r.time_norm, r.time_unit, r.qty, r.qty_unit, r.hours, r.labor_cost
+    FROM find_route_deep(p_id_prod, 1, NULL) r;
+$$ LANGUAGE sql STABLE;
+
+CREATE OR REPLACE FUNCTION find_no_route(p_id_prod INTEGER, p_route_no INTEGER)
+RETURNS TABLE (lvl INTEGER, product_id INTEGER, designation VARCHAR, product_name TEXT,
+               qty NUMERIC, qty_unit VARCHAR) AS $$
+    SELECT i.lvl, p.id, p.designation, p.name, i.qty, u.symbol
+    FROM production_route_items(p_id_prod, 1, p_route_no) i
+    JOIN product p ON p.id = i.product_id
+    JOIN product_type pt ON pt.code = p.product_type_code
+    LEFT JOIN unit u ON u.id = i.unit_id
+    WHERE pt.can_have_bom AND NOT EXISTS (SELECT 1 FROM route_operation ro WHERE ro.route_id = i.route_id)
+    ORDER BY i.path;
+$$ LANGUAGE sql STABLE;
+
+CREATE OR REPLACE FUNCTION find_no_route(p_id_prod INTEGER)
+RETURNS TABLE (lvl INTEGER, product_id INTEGER, designation VARCHAR, product_name TEXT,
+               qty NUMERIC, qty_unit VARCHAR) AS $$
+    SELECT * FROM find_no_route(p_id_prod, NULL);
+$$ LANGUAGE sql STABLE;
+
 -- Потребность в трудовых ресурсах на p_q изделий: часы и стоимость по профессиям
-CREATE OR REPLACE FUNCTION calc_labor(p_id_prod INTEGER, p_q DOUBLE PRECISION DEFAULT 1)
+CREATE OR REPLACE FUNCTION calc_labor(p_id_prod INTEGER, p_q DOUBLE PRECISION, p_route_no INTEGER)
 RETURNS TABLE (
     profession   TEXT,
     grade        INTEGER,
@@ -2068,21 +2214,26 @@ RETURNS TABLE (
     total_cost   NUMERIC
 ) AS $$
     SELECT r.profession, r.grade, r.hourly_rate,
-           ROUND(SUM(r.hours) * p_q::NUMERIC, 4),
-           ROUND(SUM(r.labor_cost) * p_q::NUMERIC, 2)
-    FROM find_route_deep(p_id_prod) r
+           ROUND(SUM(r.hours), 4),
+           ROUND(SUM(r.hours * r.hourly_rate), 2)
+    FROM find_route_deep(p_id_prod, p_q, p_route_no) r
     GROUP BY r.profession, r.grade, r.hourly_rate
     ORDER BY r.profession, r.grade;
 $$ LANGUAGE sql STABLE;
 
--- ROUTE_MATERIAL_FUNCTIONS_BEGIN
+CREATE OR REPLACE FUNCTION calc_labor(p_id_prod INTEGER, p_q DOUBLE PRECISION DEFAULT 1)
+RETURNS TABLE (profession TEXT, grade INTEGER, hourly_rate NUMERIC, total_hours NUMERIC, total_cost NUMERIC) AS $$
+    SELECT * FROM calc_labor(p_id_prod, p_q, NULL);
+$$ LANGUAGE sql STABLE;
+
 CREATE OR REPLACE FUNCTION mr_q(p_id_to INTEGER, p_q DOUBLE PRECISION DEFAULT 1)
 RETURNS TABLE (
     component_id INTEGER, designation VARCHAR, name TEXT, classifier_node_id INTEGER,
     class_name TEXT, product_type_code VARCHAR, total_quantity NUMERIC, unit VARCHAR, total_cost NUMERIC
 ) AS $$
     SELECT p.id, p.designation, p.name, p.classifier_node_id, cn.name, p.product_type_code,
-           trim_scale(norm.quantity), u.symbol, ROUND(norm.quantity * p.price, 2)
+           trim_scale(norm.quantity), u.symbol,
+           CASE WHEN m.source_operation_id IS NULL THEN ROUND(norm.quantity * p.price, 2) ELSE 0 END
     FROM route_operation_material m
     JOIN product p ON p.id = m.product_id
     JOIN classifier_node cn ON cn.id = p.classifier_node_id
@@ -2092,7 +2243,7 @@ RETURNS TABLE (
     ORDER BY p.name, p.id;
 $$ LANGUAGE sql STABLE;
 
-CREATE OR REPLACE FUNCTION route_material_tree(p_product_id INTEGER, p_q NUMERIC, p_path INTEGER[])
+CREATE OR REPLACE FUNCTION route_material_tree(p_product_id INTEGER, p_q NUMERIC, p_path INTEGER[], p_route_no INTEGER)
 RETURNS TABLE (component_id INTEGER, total_quantity NUMERIC, unit_id INTEGER) AS $$
 DECLARE
     item RECORD;
@@ -2107,15 +2258,15 @@ BEGIN
         JOIN route_operation ro ON ro.route_id = r.id
         JOIN route_operation_material m ON m.route_operation_id = ro.id
         JOIN product p ON p.id = m.product_id
-        WHERE r.product_id = p_product_id
-          AND r.route_no = (SELECT MAX(r2.route_no) FROM route r2 WHERE r2.product_id = p_product_id)
+        WHERE r.product_id = p_product_id AND m.source_operation_id IS NULL
+          AND r.route_no = COALESCE(p_route_no, (SELECT MAX(r2.route_no) FROM route r2 WHERE r2.product_id = p_product_id))
     LOOP
         IF EXISTS (
             SELECT 1 FROM route r JOIN route_operation ro ON ro.route_id = r.id
             WHERE r.product_id = item.product_id
               AND r.route_no = (SELECT MAX(r2.route_no) FROM route r2 WHERE r2.product_id = item.product_id)
         ) THEN
-            RETURN QUERY SELECT * FROM route_material_tree(item.product_id, item.quantity, p_path || p_product_id);
+            RETURN QUERY SELECT * FROM route_material_tree(item.product_id, item.quantity, p_path || p_product_id, NULL);
         ELSE
             RETURN QUERY SELECT item.product_id, item.quantity, item.unit_id;
         END IF;
@@ -2123,38 +2274,87 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql STABLE;
 
-CREATE OR REPLACE FUNCTION sum_mr(p_id_prod INTEGER, p_q DOUBLE PRECISION DEFAULT 1)
+CREATE OR REPLACE FUNCTION route_material_tree(p_product_id INTEGER, p_q NUMERIC, p_path INTEGER[])
+RETURNS TABLE (component_id INTEGER, total_quantity NUMERIC, unit_id INTEGER) AS $$
+    SELECT * FROM route_material_tree(p_product_id, p_q, p_path, NULL);
+$$ LANGUAGE sql STABLE;
+
+CREATE OR REPLACE FUNCTION sum_mr(p_id_prod INTEGER, p_q DOUBLE PRECISION, p_route_no INTEGER)
 RETURNS TABLE (
     component_id INTEGER, designation VARCHAR, name TEXT, classifier_node_id INTEGER,
     class_name TEXT, product_type_code VARCHAR, total_quantity NUMERIC, unit VARCHAR, total_cost NUMERIC
 ) AS $$
     SELECT p.id, p.designation, p.name, p.classifier_node_id, cn.name, p.product_type_code,
-           trim_scale(SUM(t.total_quantity)), u.symbol, ROUND(SUM(t.total_quantity) * p.price, 2)
-    FROM route_material_tree(p_id_prod, p_q::NUMERIC, ARRAY[]::INTEGER[]) t
-    JOIN product p ON p.id = t.component_id
+           trim_scale(SUM(t.qty)), u.symbol, ROUND(SUM(t.qty) * p.price, 2)
+    FROM production_route_items(p_id_prod, p_q::NUMERIC, p_route_no) t
+    JOIN product p ON p.id = t.product_id
     JOIN classifier_node cn ON cn.id = p.classifier_node_id
     JOIN unit u ON u.id = t.unit_id
+    WHERE t.from_route AND NOT EXISTS (SELECT 1 FROM route_operation ro WHERE ro.route_id = t.route_id)
     GROUP BY p.id, cn.name, u.id, u.symbol
     ORDER BY cn.name, p.name;
 $$ LANGUAGE sql STABLE;
 
+CREATE OR REPLACE FUNCTION sum_mr(p_id_prod INTEGER, p_q DOUBLE PRECISION DEFAULT 1)
+RETURNS TABLE (
+    component_id INTEGER, designation VARCHAR, name TEXT, classifier_node_id INTEGER,
+    class_name TEXT, product_type_code VARCHAR, total_quantity NUMERIC, unit VARCHAR, total_cost NUMERIC
+) AS $$
+    SELECT * FROM sum_mr(p_id_prod, p_q, NULL);
+$$ LANGUAGE sql STABLE;
+
+CREATE OR REPLACE FUNCTION route_operations_report(p_id_prod INTEGER, p_q DOUBLE PRECISION, p_route_no INTEGER)
+RETURNS TABLE (
+    product_name TEXT, route_no INTEGER, position_no INTEGER, operation_name TEXT, operation_class TEXT,
+    tooling TEXT, materials TEXT, total_cost NUMERIC
+) AS $$
+    SELECT r.product_name, r.route_no, r.position_no, r.operation_name, r.operation_class,
+           COALESCE((SELECT string_agg(t.designation || ' — ' || t.name || ' × ' || rt.quantity, ', ' ORDER BY t.designation)
+                     FROM route_operation_tool rt JOIN tooling t ON t.id = rt.tooling_id
+                     WHERE rt.route_operation_id = r.operation_id), '—'),
+           COALESCE((SELECT string_agg(
+                                p.name || CASE WHEN source.id IS NULL THEN '' ELSE
+                                    ' (после оп. ' || source.position_no || ': ' || COALESCE(NULLIF(source.result_state, ''), source.name) || ')'
+                                END || ' — ' || trim_scale(m.quantity) || ' ' || u.symbol || ' на ' || trim_scale(m.per_quantity),
+                                ', ' ORDER BY p.name)
+                     FROM route_operation_material m JOIN product p ON p.id = m.product_id JOIN unit u ON u.id = m.unit_id
+                     LEFT JOIN route_operation source ON source.id = m.source_operation_id
+                     WHERE m.route_operation_id = r.operation_id), '—'),
+           r.labor_cost + COALESCE((SELECT SUM(mr.total_cost) FROM mr_q(r.operation_id, r.qty::DOUBLE PRECISION) mr), 0)
+    FROM find_route_deep(p_id_prod, p_q, p_route_no) r;
+$$ LANGUAGE sql STABLE;
+
+CREATE OR REPLACE FUNCTION route_operations_report(p_id_prod INTEGER, p_q DOUBLE PRECISION DEFAULT 1)
+RETURNS TABLE (
+    product_name TEXT, route_no INTEGER, position_no INTEGER, operation_name TEXT, operation_class TEXT,
+    tooling TEXT, materials TEXT, total_cost NUMERIC
+) AS $$
+    SELECT * FROM route_operations_report(p_id_prod, p_q, NULL);
+$$ LANGUAGE sql STABLE;
+
 -- Калькуляция: материалы + труд на p_q изделий и себестоимость единицы
-CREATE OR REPLACE FUNCTION calc_cost(p_id_prod INTEGER, p_q DOUBLE PRECISION DEFAULT 1)
+CREATE OR REPLACE FUNCTION calc_cost(p_id_prod INTEGER, p_q DOUBLE PRECISION, p_route_no INTEGER)
 RETURNS TABLE (
     material_cost  NUMERIC,
     labor_cost     NUMERIC,
     total_cost     NUMERIC,
     unit_cost      NUMERIC
 ) AS $$
-    SELECT m.v, l.v, m.v + l.v, ROUND((m.v + l.v) / p_q::NUMERIC, 2)
-    FROM (SELECT COALESCE(SUM(c.total_cost), 0) AS v FROM sum_mr(p_id_prod, p_q) c) m,
-         (SELECT COALESCE(SUM(b.total_cost), 0) AS v FROM calc_labor(p_id_prod, p_q) b) l;
+    SELECT m.v + b.v, l.v, m.v + b.v + l.v, ROUND((m.v + b.v + l.v) / p_q::NUMERIC, 2)
+    FROM (SELECT COALESCE(SUM(c.total_cost), 0) AS v FROM sum_mr(p_id_prod, p_q, p_route_no) c) m,
+         (SELECT COALESCE(SUM(c.total_cost), 0) AS v FROM calc_bom(p_id_prod, p_q) c) b,
+         (SELECT COALESCE(SUM(l.total_cost), 0) AS v FROM calc_labor(p_id_prod, p_q, p_route_no) l) l;
 $$ LANGUAGE sql STABLE;
--- ROUTE_MATERIAL_FUNCTIONS_END
+
+CREATE OR REPLACE FUNCTION calc_cost(p_id_prod INTEGER, p_q DOUBLE PRECISION DEFAULT 1)
+RETURNS TABLE (material_cost NUMERIC, labor_cost NUMERIC, total_cost NUMERIC, unit_cost NUMERIC) AS $$
+    SELECT * FROM calc_cost(p_id_prod, p_q, NULL);
+$$ LANGUAGE sql STABLE;
+-- ROUTE_V9_FUNCTIONS_END
 
 -- Отметка для bootstrap: все объекты и начальные данные уже загружены.
 CREATE TABLE schema_version (
     version INTEGER NOT NULL
 );
 
-INSERT INTO schema_version (version) VALUES (7);
+INSERT INTO schema_version (version) VALUES (9);

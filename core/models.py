@@ -251,6 +251,8 @@ class RouteOperation(models.Model):
     profession = models.ForeignKey(Profession, on_delete=models.DO_NOTHING,
                                    db_column='profession_id')
     time_norm = models.DecimalField(max_digits=10, decimal_places=2)
+    setup_time = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    result_state = models.TextField(default='', blank=True)
     time_unit = models.ForeignKey('Unit', on_delete=models.DO_NOTHING,
                                   db_column='time_unit_id', related_name='+')
 
@@ -280,6 +282,9 @@ class RouteOperationMaterial(models.Model):
     per_quantity = models.DecimalField(max_digits=18, decimal_places=6, default=1)
     unit = models.ForeignKey('Unit', on_delete=models.DO_NOTHING,
                              db_column='unit_id', related_name='+')
+    source_operation = models.ForeignKey(RouteOperation, on_delete=models.DO_NOTHING,
+                                         db_column='source_operation_id', related_name='output_usages',
+                                         null=True, blank=True)
 
     class Meta:
         db_table = 'route_operation_material'

@@ -67,8 +67,10 @@ from .service import (
     get_bom_changes,
     get_bom_change_log,
     find_route_deep,
+    find_no_route,
     mr_q,
     sum_mr,
+    route_operations_report,
     calc_labor,
     calc_cost,
 )
@@ -1816,6 +1818,8 @@ def _serialize_route_operation(o):
         "work_center_group_id": o.work_center_group_id,
         "profession_id": o.profession_id,
         "time_norm": float(o.time_norm),
+        "setup_time": float(o.setup_time),
+        "result_state": o.result_state,
         "time_unit_id": o.time_unit_id,
     }
 
@@ -1832,6 +1836,7 @@ def _serialize_operation_material(m):
         "id": m.id,
         "route_operation_id": m.route_operation_id,
         "product_id": m.product_id,
+        "source_operation_id": m.source_operation_id,
         "quantity": float(m.quantity),
         "per_quantity": float(m.per_quantity),
         "unit_id": m.unit_id,
@@ -1899,7 +1904,8 @@ def api_delete_route(request, route_id):
 # ---------- операции маршрута ----------
 
 """Добавить операцию в маршрут.
-    {route_id, name, operation_class_id, work_center_group_id, profession_id, time_norm, time_unit_id, position_no}"""
+    {route_id, name, operation_class_id, work_center_group_id, profession_id,
+     time_norm, setup_time, time_unit_id, result_state, position_no}"""
 @csrf_exempt
 @require_http_methods(["POST"])
 def api_create_route_operation(request):
@@ -1912,6 +1918,8 @@ def api_create_route_operation(request):
             work_center_group_id=payload.get("work_center_group_id"),
             profession_id=payload.get("profession_id"),
             time_norm=payload.get("time_norm"),
+            setup_time=payload.get("setup_time", 0),
+            result_state=payload.get("result_state", ""),
             time_unit_id=payload.get("time_unit_id"),
             position_no=payload.get("position_no"),
         )
@@ -1919,7 +1927,7 @@ def api_create_route_operation(request):
     except (TypeError, ValueError) as e:
         return _json_error(str(e))
 
-"Изменить операцию маршрута. {operation_id, name, operation_class_id, work_center_group_id, profession_id, time_norm, time_unit_id, position_no}"
+"Изменить выбранные поля операции маршрута"
 @csrf_exempt
 @require_http_methods(["PUT"])
 def api_update_route_operation(request):
@@ -1932,6 +1940,8 @@ def api_update_route_operation(request):
             work_center_group_id=payload.get("work_center_group_id"),
             profession_id=payload.get("profession_id"),
             time_norm=payload.get("time_norm"),
+            setup_time=payload.get("setup_time"),
+            result_state=payload.get("result_state"),
             time_unit_id=payload.get("time_unit_id"),
             position_no=payload.get("position_no"),
         )
@@ -1997,7 +2007,7 @@ def api_delete_operation_tool(request, operation_tool_id):
 
 # ---------- материалы и комплектующие операции ----------
 
-"Добавить материал в операцию. {operation_id, product_id, quantity, per_quantity, unit_id}"
+"Добавить материал в операцию. {operation_id, product_id, quantity, per_quantity, unit_id, source_operation_id}"
 @csrf_exempt
 @require_http_methods(["POST"])
 def api_add_operation_material(request):
@@ -2009,22 +2019,26 @@ def api_add_operation_material(request):
             quantity=payload.get("quantity"),
             per_quantity=payload.get("per_quantity", 1),
             unit_id=payload.get("unit_id"),
+            source_operation_id=payload.get("source_operation_id"),
         )
         return JsonResponse({"ok": True, "data": _serialize_operation_material(item)})
     except (TypeError, ValueError) as e:
         return _json_error(str(e))
 
-"Изменить норму расхода материала в операции. {operation_material_id, quantity, per_quantity, unit_id}"
+"Изменить выбранные поля материала операции. source_operation_id=null снимает ссылку"
 @csrf_exempt
 @require_http_methods(["PUT"])
 def api_update_operation_material(request):
     try:
         payload = _parse_json(request)
+        source = {"source_operation_id": payload["source_operation_id"]} if "source_operation_id" in payload else {}
         item = update_operation_material(
             operation_material_id=payload.get("operation_material_id"),
             quantity=payload.get("quantity"),
             per_quantity=payload.get("per_quantity"),
             unit_id=payload.get("unit_id"),
+            product_id=payload.get("product_id"),
+            **source,
         )
         return JsonResponse({"ok": True, "data": _serialize_operation_material(item)})
     except (TypeError, ValueError) as e:
@@ -2048,7 +2062,16 @@ def api_delete_operation_material(request, operation_material_id):
 @require_http_methods(["GET"])
 def api_technology_routes(request, product_id):
     try:
-        rows = find_route_deep(product_id)
+        rows = find_route_deep(product_id, request.GET.get("quantity", 1), request.GET.get("route_no"))
+        return JsonResponse({"ok": True, "data": [_serialize_db_row(r) for r in rows]})
+    except (TypeError, ValueError) as e:
+        return _json_error(str(e))
+
+"Изготавливаемые изделия без операций в расчётном маршруте"
+@require_http_methods(["GET"])
+def api_technology_no_route(request, product_id):
+    try:
+        rows = find_no_route(product_id, request.GET.get("route_no"))
         return JsonResponse({"ok": True, "data": [_serialize_db_row(r) for r in rows]})
     except (TypeError, ValueError) as e:
         return _json_error(str(e))
@@ -2062,11 +2085,20 @@ def api_operation_materials_norm(request, operation_id):
     except (TypeError, ValueError) as e:
         return _json_error(str(e))
 
+"Детализация маршрутной карты по операциям"
+@require_http_methods(["GET"])
+def api_technology_operation_report(request, product_id):
+    try:
+        rows = route_operations_report(product_id, request.GET.get("quantity", 1), request.GET.get("route_no"))
+        return JsonResponse({"ok": True, "data": [_serialize_db_row(r) for r in rows]})
+    except (TypeError, ValueError) as e:
+        return _json_error(str(e))
+
 "Сводные нормы материалов маршрута"
 @require_http_methods(["GET"])
 def api_technology_materials(request, product_id):
     try:
-        rows = sum_mr(product_id, request.GET.get("quantity", 1))
+        rows = sum_mr(product_id, request.GET.get("quantity", 1), request.GET.get("route_no"))
         return JsonResponse({"ok": True, "data": [_serialize_db_row(r) for r in rows]})
     except (TypeError, ValueError) as e:
         return _json_error(str(e))
@@ -2075,7 +2107,7 @@ def api_technology_materials(request, product_id):
 @require_http_methods(["GET"])
 def api_technology_labor(request, product_id):
     try:
-        rows = calc_labor(product_id, request.GET.get("quantity", 1))
+        rows = calc_labor(product_id, request.GET.get("quantity", 1), request.GET.get("route_no"))
         return JsonResponse({"ok": True, "data": [_serialize_db_row(r) for r in rows]})
     except (TypeError, ValueError) as e:
         return _json_error(str(e))
@@ -2084,7 +2116,7 @@ def api_technology_labor(request, product_id):
 @require_http_methods(["GET"])
 def api_technology_cost(request, product_id):
     try:
-        row = calc_cost(product_id, request.GET.get("quantity", 1))
+        row = calc_cost(product_id, request.GET.get("quantity", 1), request.GET.get("route_no"))
         return JsonResponse({"ok": True, "data": _serialize_db_row(row)})
     except (TypeError, ValueError) as e:
         return _json_error(str(e))

@@ -145,29 +145,39 @@
                 <select id="routeOpClass" required></select>
                 <select id="routeOpGroup" required></select>
                 <select id="routeOpProfession" required></select>
-                <label for="routeOpTime">Время</label>
+                <input id="routeOpResult" placeholder="Состояние после операции" aria-label="Состояние после операции">
+                <label for="routeOpSetup">Тпз на партию</label>
+                <input type="number" id="routeOpSetup" min="0" step="any" value="0" required>
+                <label for="routeOpTime">Тшт на единицу</label>
                 <input type="number" id="routeOpTime" min="0.01" step="any" value="1" required>
                 <select id="routeOpTimeUnit" required></select>
                 <button type="submit">Добавить операцию</button>
             </form>
             <p id="routeEmpty" class="muted" hidden>Маршрут не задан</p>
             <div id="routeOperations"></div>
-                        <h3>2. Анализ технологичности</h3>
-            <p class="hint">Операции маршрутов изделия и всех его компонентов на всю глубину состава (последняя версия маршрута).</p>
+            <h3>2. Анализ технологичности</h3>
+            <form id="routeCalcForm" class="form-row">
+                <label for="routeQuantity">Размер партии (в единицах конечного изделия):</label>
+                <input type="number" id="routeQuantity" value="1000" min="1" step="1" required>
+            </form>
+            <p class="hint">Для конечного изделия анализ и расчёты используют выбранную версию маршрута, для вложенных изделий — последнюю. Количество указано на партию.</p>
             <div id="routeDeep"></div>
+            <h4>Изготавливаемые изделия без операций</h4>
+            <div id="routeNoRoute"></div>
 
             <h3>3. Нормы расхода и потребность в ресурсах</h3>
-            <p class="hint">Нормы расхода и себестоимость рассчитываются по маршрутам с наибольшим номером, независимо от версии, выбранной для редактирования.</p>
-            <form id="routeCalcForm" class="form-row">
-                <label for="routeQuantity">Количество изделий:</label>
-                <input type="number" id="routeQuantity" value="1000" min="1" step="1">
-            </form>
-            <h4>Материальные ресурсы</h4>
+            <h4>Маршрутная карта по операциям</h4>
+            <p class="hint">Стоимость операции включает труд и непосредственно указанные в ней материалы на партию, без стоимости оснастки. Итоговая калькуляция использует своды, а не сумму строк этой таблицы.</p>
+            <div id="routeOperationReport"></div>
+            <h4>Материалы спецификации</h4>
+            <div id="routeBomMaterials"></div>
+            <h4>Материалы маршрута</h4>
             <div id="routeMaterials"></div>
             <h4>Трудовые ресурсы</h4>
             <div id="routeLabor"></div>
 
             <h3>4. Калькуляция себестоимости</h3>
+            <p class="hint">Материалы спецификации и маршрута суммируются. Один и тот же фактический расход не следует вводить в обе группы: он будет учтён дважды.</p>
             <div id="routeCost"></div>
         </div>
     </section>

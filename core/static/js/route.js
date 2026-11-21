@@ -168,15 +168,21 @@ function renderRouteOperations(details) {
     }
     var lastIndex = details.operations.length - 1;
     container.innerHTML = details.operations.map(function (op, index) {
-        return renderRouteOperationCard(op, index === 0, index === lastIndex);
+        return renderRouteOperationCard(op, index === 0, index === lastIndex, details.operations.slice(0, index));
     }).join('');
 }
 
 // Карточка операции: поля операции, инструмент и оснастка, материалы и комплектующие
-function renderRouteOperationCard(op, isFirst, isLast) {
+function renderRouteOperationCard(op, isFirst, isLast, predecessors) {
     var refs = routeState.refs;
+    function sourceOptions(selected, canBeExternal) {
+        return (canBeExternal ? '<option value="">Внешний ресурс</option>' : '<option value="" disabled>Выберите операцию</option>')
+            + routeSelectOptions(predecessors, function (o) {
+                return '№' + o.position_no + ' — ' + (o.result_state || o.name);
+            }, selected, '');
+    }
     var materialProducts = refs.products.filter(function (p) {
-        return String(p.id) !== String(routeState.productId);
+        return predecessors.length || String(p.id) !== String(routeState.productId);
     });
 
     var html = '<div class="route-operation" data-id="' + op.id + '" data-position="' + op.position_no + '"'
@@ -191,7 +197,9 @@ function renderRouteOperationCard(op, isFirst, isLast) {
         + '<select class="op-group">' + routeTreeOptions(refs.workCenters, op.work_center_group.id, 'Оборудование (ГРЦ)') + '</select>'
         + '<select class="op-profession">'
         + routeSelectOptions(refs.professions, routeProfessionLabel, op.profession.id, '') + '</select>'
-        + '<input class="op-time" type="number" min="0.01" step="any" value="' + op.time_norm + '">'
+        + '<input class="op-result" aria-label="Состояние после операции" placeholder="Состояние после операции" value="' + escapeHtml(op.result_state || '') + '">'
+        + '<label>Тпз <input class="op-setup" type="number" min="0" step="any" value="' + op.setup_time + '"></label>'
+        + '<label>Тшт <input class="op-time" type="number" min="0.01" step="any" value="' + op.time_norm + '"></label>'
         + '<select class="op-time-unit">'
         + routeSelectOptions(refs.timeUnits, function (u) { return u.symbol; }, op.time_unit_id, '') + '</select>'
         + '<button type="button" class="op-up"' + (isFirst ? ' disabled' : '') + '>↑</button>'
@@ -229,6 +237,11 @@ function renderRouteOperationCard(op, isFirst, isLast) {
     html += renderTable([
         { title: 'Обозначение', render: function (m) { return escapeHtml(m.designation || '—'); } },
         { title: 'Материал', render: function (m) { return escapeHtml(m.name); } },
+        { title: 'Источник', render: function (m) {
+            if (String(m.product_id) !== String(routeState.productId)) return 'Внешний ресурс';
+            return '<select class="mat-source-edit" aria-label="Источник ресурса">'
+                + sourceOptions(m.source_operation_id, false) + '</select>';
+        } },
         { title: 'Норма', num: true, render: function (m) {
             return '<input class="mat-qty-edit" type="number" min="0.000001" step="any" value="' + m.quantity + '">';
         } },
@@ -249,6 +262,7 @@ function renderRouteOperationCard(op, isFirst, isLast) {
         + '<select class="mat-new-product">'
         + routeSelectOptions(materialProducts, routeProductLabel, '', 'Материал или комплектующее')
         + '</select>'
+        + '<select class="mat-new-source" aria-label="Источник ресурса">' + sourceOptions(null, true) + '</select>'
         + '<label>Норма</label>'
         + '<input class="mat-new-qty" type="number" min="0.000001" step="any" value="1">'
         + '<label>На</label>'
@@ -334,6 +348,8 @@ document.getElementById('routeOperationForm').addEventListener('submit', functio
                 operation_class_id: document.getElementById('routeOpClass').value,
                 work_center_group_id: document.getElementById('routeOpGroup').value,
                 profession_id: document.getElementById('routeOpProfession').value,
+                result_state: document.getElementById('routeOpResult').value,
+                setup_time: document.getElementById('routeOpSetup').value,
                 time_norm: document.getElementById('routeOpTime').value,
                 time_unit_id: document.getElementById('routeOpTimeUnit').value
             });
@@ -341,6 +357,8 @@ document.getElementById('routeOperationForm').addEventListener('submit', functio
         .then(function () {
             showMessage('Операция добавлена', 'success');
             document.getElementById('routeOpName').value = '';
+            document.getElementById('routeOpResult').value = '';
+            document.getElementById('routeOpSetup').value = '0';
             document.getElementById('routeOpTime').value = '1';
             // если маршрут только что создан, обновляем и список маршрутов, и список изделий
             if (routeWasMissing) tabLoaders.route(); else loadRouteDetails();
@@ -352,6 +370,13 @@ document.getElementById('routeOperationForm').addEventListener('submit', functio
 });
 
 // ---------- действия внутри карточек операций ----------
+
+document.getElementById('routeOperations').addEventListener('change', function (e) {
+    if (!e.target.classList.contains('mat-new-source')) return;
+    var product = e.target.closest('.route-operation').querySelector('.mat-new-product');
+    product.value = e.target.value ? routeState.productId : '';
+    product.disabled = Boolean(e.target.value);
+});
 
 document.getElementById('routeOperations').addEventListener('click', function (e) {
     var t = e.target;
@@ -376,6 +401,8 @@ document.getElementById('routeOperations').addEventListener('click', function (e
             operation_class_id: card.querySelector('.op-class').value,
             work_center_group_id: card.querySelector('.op-group').value,
             profession_id: card.querySelector('.op-profession').value,
+            result_state: card.querySelector('.op-result').value,
+            setup_time: card.querySelector('.op-setup').value,
             time_norm: card.querySelector('.op-time').value,
             time_unit_id: card.querySelector('.op-time-unit').value
         }).then(function () { done('Операция сохранена'); }).catch(routeFail);
@@ -423,6 +450,7 @@ document.getElementById('routeOperations').addEventListener('click', function (e
         apiRequest('/api/route-operation-materials/add/', 'POST', {
             operation_id: operationId,
             product_id: card.querySelector('.mat-new-product').value,
+            source_operation_id: card.querySelector('.mat-new-source').value || null,
             quantity: card.querySelector('.mat-new-qty').value,
             per_quantity: card.querySelector('.mat-new-per').value,
             unit_id: card.querySelector('.mat-new-unit').value
@@ -430,8 +458,10 @@ document.getElementById('routeOperations').addEventListener('click', function (e
         return;
     }
     if (t.classList.contains('mat-save')) {
+        var source = row.querySelector('.mat-source-edit');
         apiRequest('/api/route-operation-materials/update/', 'PUT', {
             operation_material_id: rowId,
+            source_operation_id: source ? source.value : null,
             quantity: row.querySelector('.mat-qty-edit').value,
             per_quantity: row.querySelector('.mat-per-edit').value,
             unit_id: row.querySelector('.mat-unit-edit').value
@@ -452,13 +482,16 @@ function loadRouteCalc() {
     if (!pid) return;
     var quantity = document.getElementById('routeQuantity').value || 1;
     var q = encodeURIComponent(quantity);
+    var selected = routeState.routes.find(function (r) { return String(r.id) === String(routeState.routeId); });
+    var version = selected ? '&route_no=' + encodeURIComponent(selected.route_no) : '';
+    var query = '?quantity=' + q + version;
 
     function show(boxId, err) {
         document.getElementById(boxId).innerHTML = '<p class="muted">' + escapeHtml(err.message) + '</p>';
     }
 
     // 2. все операции маршрутов на всю глубину
-    apiRequest('/api/technology/' + pid + '/routes/').then(function (rows) {
+    apiRequest('/api/technology/' + pid + '/routes/' + query).then(function (rows) {
         document.getElementById('routeDeep').innerHTML = renderTable([
             { title: 'Изделие', render: function (r) {
                 return '<span style="padding-left:' + (r.lvl * 20) + 'px">'
@@ -470,13 +503,46 @@ function loadRouteCalc() {
             { title: 'Класс', render: function (r) { return escapeHtml(r.operation_class); } },
             { title: 'ГРЦ', render: function (r) { return escapeHtml(r.work_center_group); } },
             { title: 'Профессия', render: function (r) { return escapeHtml(r.profession + ', разр. ' + r.grade); } },
-            { title: 'Норма времени', num: true, render: function (r) { return formatNumber(r.time_norm) + ' ' + escapeHtml(r.time_unit); } },
-            { title: 'Количество', num: true, render: function (r) { return formatNumber(r.qty) + ' ' + escapeHtml(r.qty_unit || ''); } }
+            { title: 'Состояние после операции', render: function (r) { return escapeHtml(r.result_state || '—'); } },
+            { title: 'Тпз на партию', num: true, render: function (r) { return formatNumber(r.setup_time) + ' ' + escapeHtml(r.time_unit); } },
+            { title: 'Тшт на единицу', num: true, render: function (r) { return formatNumber(r.time_norm) + ' ' + escapeHtml(r.time_unit); } },
+            { title: 'Трудоёмкость, ч', num: true, render: function (r) { return formatNumber(r.hours); } },
+            { title: 'Количество на партию', num: true, render: function (r) { return formatNumber(r.qty) + ' ' + escapeHtml(r.qty_unit || ''); } }
         ], rows, 'Маршруты для изделия и его компонентов не заданы');
     }).catch(function (e) { show('routeDeep', e); });
 
-    // 3. материалы маршрута и труд
-    apiRequest('/api/technology/' + pid + '/materials/?quantity=' + q).then(function (rows) {
+    apiRequest('/api/technology/' + pid + '/no-route/' + (selected ? '?route_no=' + encodeURIComponent(selected.route_no) : '')).then(function (rows) {
+        document.getElementById('routeNoRoute').innerHTML = renderTable([
+            { title: 'Обозначение', render: function (r) { return escapeHtml(r.designation || '—'); } },
+            { title: 'Изделие', render: function (r) { return escapeHtml(r.product_name || r.name); } }
+        ], rows, 'Все изготавливаемые изделия имеют операции');
+    }).catch(function (e) { show('routeNoRoute', e); });
+
+    apiRequest('/api/technology/' + pid + '/operation-report/' + query).then(function (rows) {
+        document.getElementById('routeOperationReport').innerHTML = renderTable([
+            { title: 'Изделие', render: function (r) { return escapeHtml(r.product_name); } },
+            { title: 'Маршрут', render: function (r) { return '№' + r.route_no; } },
+            { title: '№ оп.', num: true, render: function (r) { return r.position_no; } },
+            { title: 'Операция', render: function (r) { return escapeHtml(r.operation_name); } },
+            { title: 'Класс', render: function (r) { return escapeHtml(r.operation_class); } },
+            { title: 'Оснастка и инструмент', render: function (r) { return escapeHtml(r.tooling); } },
+            { title: 'Материалы и комплектующие', render: function (r) { return escapeHtml(r.materials); } },
+            { title: 'Стоимость, руб', num: true, render: function (r) { return formatNumber(r.total_cost); } }
+        ], rows, 'Операции маршрута не заданы');
+    }).catch(function (e) { show('routeOperationReport', e); });
+
+    // 3. материалы спецификации, маршрута и труд
+    apiRequest('/api/bom/' + pid + '/calc/?quantity=' + q).then(function (rows) {
+        document.getElementById('routeBomMaterials').innerHTML = renderTable([
+            { title: 'Обозначение', render: function (r) { return escapeHtml(r.designation || '—'); } },
+            { title: 'Наименование', render: function (r) { return escapeHtml(r.name); } },
+            { title: 'Класс', render: function (r) { return escapeHtml(r.class_name); } },
+            { title: 'Количество', num: true, render: function (r) { return formatNumber(r.total_quantity) + ' ' + escapeHtml(r.unit); } },
+            { title: 'Стоимость, руб', num: true, render: function (r) { return formatNumber(r.total_cost); } }
+        ], rows, 'Материалы спецификации не заданы');
+    }).catch(function (e) { show('routeBomMaterials', e); });
+
+    apiRequest('/api/technology/' + pid + '/materials/' + query).then(function (rows) {
         document.getElementById('routeMaterials').innerHTML = renderTable([
             { title: 'Обозначение', render: function (r) { return escapeHtml(r.designation || '—'); } },
             { title: 'Наименование', render: function (r) { return escapeHtml(r.name); } },
@@ -486,7 +552,7 @@ function loadRouteCalc() {
         ], rows, 'Материалы маршрута не заданы');
     }).catch(function (e) { show('routeMaterials', e); });
 
-    apiRequest('/api/technology/' + pid + '/labor/?quantity=' + q).then(function (rows) {
+    apiRequest('/api/technology/' + pid + '/labor/' + query).then(function (rows) {
         document.getElementById('routeLabor').innerHTML = renderTable([
             { title: 'Профессия', render: function (r) { return escapeHtml(r.profession); } },
             { title: 'Разряд', num: true, render: function (r) { return r.grade; } },
@@ -497,9 +563,9 @@ function loadRouteCalc() {
     }).catch(function (e) { show('routeLabor', e); });
 
     // 4. калькуляция
-    apiRequest('/api/technology/' + pid + '/cost/?quantity=' + q).then(function (c) {
+    apiRequest('/api/technology/' + pid + '/cost/' + query).then(function (c) {
         document.getElementById('routeCost').innerHTML = renderTable([
-            { title: 'Материалы, руб', num: true, render: function (r) { return formatNumber(r.material_cost); } },
+            { title: 'Материалы спецификации и маршрута, руб', num: true, render: function (r) { return formatNumber(r.material_cost); } },
             { title: 'Труд, руб', num: true, render: function (r) { return formatNumber(r.labor_cost); } },
             { title: 'Итого, руб', num: true, render: function (r) { return formatNumber(r.total_cost); } },
             { title: 'Себестоимость единицы, руб', num: true, render: function (r) { return formatNumber(r.unit_cost); } }

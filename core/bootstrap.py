@@ -11,7 +11,8 @@ from django.db.migrations.recorder import MigrationRecorder
 
 SCHEMA_FILE = settings.BASE_DIR / 'schema.sql'
 # Схема v5 уже содержала функции v6, а патч v6 не менял отметку версии.
-COMPATIBLE_SCHEMA_VERSIONS = {5, 6, 7}
+CURRENT_SCHEMA_VERSION = 9
+COMPATIBLE_SCHEMA_VERSIONS = {5, 6, 7, 8, CURRENT_SCHEMA_VERSION}
 
 
 def _log(msg):
@@ -58,11 +59,11 @@ def ensure_schema():
                     f'Схема версии {version} несовместима с {SCHEMA_FILE.name}. '
                     'Для локальной БД см. инструкцию по пересозданию схемы в README.md.'
                 )
-            if version < 7:
+            if version < CURRENT_SCHEMA_VERSION:
                 schema = SCHEMA_FILE.read_text(encoding='utf-8')
-                functions = schema.split('-- ROUTE_MATERIAL_FUNCTIONS_BEGIN', 1)[1].split('-- ROUTE_MATERIAL_FUNCTIONS_END', 1)[0]
-                cur.execute(functions)
-                cur.execute('UPDATE schema_version SET version = 7')
+                route_upgrade = schema.split('-- ROUTE_V9_FUNCTIONS_BEGIN', 1)[1].split('-- ROUTE_V9_FUNCTIONS_END', 1)[0]
+                cur.execute(route_upgrade)
+                cur.execute('UPDATE schema_version SET version = %s', [CURRENT_SCHEMA_VERSION])
             return
 
         _log(f'Схема не найдена — загружаю {SCHEMA_FILE.name}')

@@ -1742,13 +1742,16 @@ def _require_ref(model, obj_id, title):
         raise ValueError(f"Не найдено: {title}")
     return obj_id
 
-"Положительное число (Decimal)"
-def _check_positive_decimal(value, title):
+def _check_positive_decimal(value, title, *, allow_zero=False):
     try:
         value = Decimal(str(value))
     except Exception as exc:
         raise ValueError(f"«{title}» должно быть числом") from exc
-    if value <= 0:
+    if not value.is_finite():
+        raise ValueError(f"«{title}» должно быть конечным числом")
+    if allow_zero and value < 0:
+        raise ValueError(f"«{title}» не может быть меньше нуля")
+    if not allow_zero and value <= 0:
         raise ValueError(f"«{title}» должно быть больше нуля")
     return value
 
@@ -1837,7 +1840,8 @@ def delete_route(route_id):
     route = _get_by_id(Route, route_id, "маршрут")
     try:
         with transaction.atomic():
-            route.delete()
+            _lock_route(route.id).delete()
+            _check_route_source_fk()
     except DatabaseError as e:
         raise ValueError(_db_message(e)) from e
 
@@ -1877,6 +1881,7 @@ def get_route_details(route_id):
             "product_id": m.product_id,
             "designation": m.product.designation,
             "name": m.product.name,
+            "source_operation_id": m.source_operation_id,
             "quantity": float(m.quantity),
             "per_quantity": float(m.per_quantity),
             "unit_id": m.unit_id,
@@ -1906,6 +1911,8 @@ def get_route_details(route_id):
                     "hourly_rate": float(o.profession.hourly_rate),
                 },
                 "time_norm": float(o.time_norm),
+                "setup_time": float(o.setup_time),
+                "result_state": o.result_state,
                 "time_unit_id": o.time_unit_id,
                 "time_unit_symbol": o.time_unit.symbol,
                 "tools": tools_by_operation.get(o.id, []),
@@ -1930,47 +1937,72 @@ def _renumber_route_operations(route_id, ordered_ids=None):
             RouteOperation.objects.filter(route_id=route_id)
             .order_by('position_no', 'id').values_list('id', flat=True)
         )
+    with connection.cursor() as cur:
+        cur.execute('SET CONSTRAINTS trg_check_route_operation_dependency DEFERRED')
     for index, operation_id in enumerate(ordered_ids, start=1):
         RouteOperation.objects.filter(id=operation_id).update(position_no=-index)
     for index, operation_id in enumerate(ordered_ids, start=1):
         RouteOperation.objects.filter(id=operation_id).update(position_no=index)
+    with connection.cursor() as cur:
+        cur.execute('SET CONSTRAINTS trg_check_route_operation_dependency IMMEDIATE')
+        cur.execute('SET CONSTRAINTS trg_check_route_operation_dependency DEFERRED')
+
+
+def _check_route_source_fk():
+    with connection.cursor() as cur:
+        cur.execute('SET CONSTRAINTS fk_route_material_source_operation IMMEDIATE')
+        cur.execute('SET CONSTRAINTS fk_route_material_source_operation DEFERRED')
+
+
+def _lock_route(route_id):
+    route = Route.objects.select_for_update().filter(id=route_id).first()
+    if route is None:
+        raise ValueError("Не найдено: маршрут")
+    return route
+
+
+def _lock_route_for_operation(operation_id):
+    operation = _get_by_id(RouteOperation, operation_id, "операция маршрута")
+    route = _lock_route(operation.route_id)
+    operation = _get_by_id(RouteOperation, operation.id, "операция маршрута")
+    return route, operation
 
 "Переместить операцию на новую позицию в последовательности (остальные сдвигаются)"
 def move_route_operation(operation_id, new_position):
-    operation = _get_by_id(RouteOperation, operation_id, "операция маршрута")
     new_position = _check_positive_int(new_position, "Позиция")
-
-    ordered_ids = list(
-        RouteOperation.objects.filter(route_id=operation.route_id)
-        .order_by('position_no', 'id').values_list('id', flat=True)
-    )
-    ordered_ids.remove(operation.id)
-    new_position = min(new_position, len(ordered_ids) + 1)
-    ordered_ids.insert(new_position - 1, operation.id)
-
     try:
         with transaction.atomic():
-            _renumber_route_operations(operation.route_id, ordered_ids)
+            route, operation = _lock_route_for_operation(operation_id)
+            ordered_ids = list(
+                RouteOperation.objects.filter(route_id=route.id)
+                .order_by('position_no', 'id').values_list('id', flat=True)
+            )
+            ordered_ids.remove(operation.id)
+            ordered_ids.insert(new_position - 1, operation.id)
+            _renumber_route_operations(route.id, ordered_ids)
+            return RouteOperation.objects.get(id=operation.id)
     except DatabaseError as e:
         raise ValueError(_db_message(e)) from e
-    return RouteOperation.objects.get(id=operation.id)
 
 """Добавление операции в маршрут. Для операции указываются класс операции, ГРЦ (оборудование),
     профессия (квалификация задаётся разрядом профессии) и норма времени.
     position_no не указан - операция добавляется в конец"""
 def create_route_operation(route_id, name, operation_class_id, work_center_group_id, profession_id,
-                           time_norm, time_unit_id, position_no=None):
+                           time_norm, time_unit_id, position_no=None, setup_time=0, result_state=''):
     route = _get_by_id(Route, route_id, "маршрут")
     operation_class_id = _require_ref(OperationClass, operation_class_id, "класс операций")
     work_center_group_id = _require_ref(WorkCenterGroup, work_center_group_id, "группа рабочих центров")
     profession_id = _require_ref(Profession, profession_id, "профессия")
     time_unit_id = _require_ref(Unit, time_unit_id, "единица времени")
-    time_norm = _check_positive_decimal(time_norm, "Норма времени")
+    time_norm = _check_positive_decimal(time_norm, "Штучное время")
+    setup_time = _check_positive_decimal(setup_time, "Подготовительно-заключительное время", allow_zero=True)
+    result_state = _check_result_state(result_state)
 
     name = (name or "").strip() or OperationClass.objects.get(id=operation_class_id).name
 
     try:
         with transaction.atomic():
+            _lock_route(route.id)
             operation = RouteOperation(
                 route_id=route.id,
                 position_no=_next_operation_position(route.id),
@@ -1979,6 +2011,8 @@ def create_route_operation(route_id, name, operation_class_id, work_center_group
                 work_center_group_id=work_center_group_id,
                 profession_id=profession_id,
                 time_norm=time_norm,
+                setup_time=setup_time,
+                result_state=result_state,
                 time_unit_id=time_unit_id,
             )
             operation.save()
@@ -1989,45 +2023,55 @@ def create_route_operation(route_id, name, operation_class_id, work_center_group
         raise ValueError(_db_message(e)) from e
     return RouteOperation.objects.get(id=operation.id)
 
+def _check_result_state(value):
+    if not isinstance(value, str):
+        raise ValueError("Состояние изделия после операции должно быть строкой")
+    return value.strip()
+
+
 "Редактирование операции маршрута. Передаются только изменяемые поля"
 def update_route_operation(operation_id, name=None, operation_class_id=None, work_center_group_id=None,
-                           profession_id=None, time_norm=None, time_unit_id=None, position_no=None):
-    operation = _get_by_id(RouteOperation, operation_id, "операция маршрута")
-
-    if name is not None:
-        name = name.strip()
-        if not name:
-            raise ValueError("Название операции не может быть пустым")
-        operation.name = name
-
-    if operation_class_id is not None:
-        operation.operation_class_id = _require_ref(OperationClass, operation_class_id, "класс операций")
-    if work_center_group_id is not None:
-        operation.work_center_group_id = _require_ref(WorkCenterGroup, work_center_group_id, "группа рабочих центров")
-    if profession_id is not None:
-        operation.profession_id = _require_ref(Profession, profession_id, "профессия")
-    if time_unit_id is not None:
-        operation.time_unit_id = _require_ref(Unit, time_unit_id, "единица времени")
-    if time_norm is not None:
-        operation.time_norm = _check_positive_decimal(time_norm, "Норма времени")
-
+                           profession_id=None, time_norm=None, time_unit_id=None, position_no=None,
+                           setup_time=None, result_state=None):
     try:
         with transaction.atomic():
+            _, operation = _lock_route_for_operation(operation_id)
+            if name is not None:
+                name = name.strip()
+                if not name:
+                    raise ValueError("Название операции не может быть пустым")
+                operation.name = name
+            if operation_class_id is not None:
+                operation.operation_class_id = _require_ref(OperationClass, operation_class_id, "класс операций")
+            if work_center_group_id is not None:
+                operation.work_center_group_id = _require_ref(WorkCenterGroup, work_center_group_id, "группа рабочих центров")
+            if profession_id is not None:
+                operation.profession_id = _require_ref(Profession, profession_id, "профессия")
+            if time_unit_id is not None:
+                operation.time_unit_id = _require_ref(Unit, time_unit_id, "единица времени")
+            if time_norm is not None:
+                operation.time_norm = _check_positive_decimal(time_norm, "Штучное время")
+            if setup_time is not None:
+                operation.setup_time = _check_positive_decimal(setup_time, "Подготовительно-заключительное время", allow_zero=True)
+            if result_state is not None:
+                operation.result_state = _check_result_state(result_state)
             operation.save()
             if position_no not in (None, ""):
-                move_route_operation(operation.id, position_no)
+                return move_route_operation(operation.id, position_no)
+            return operation
     except DatabaseError as e:
         raise ValueError(_db_message(e)) from e
-    return RouteOperation.objects.get(id=operation.id)
 
 "Удаление операции маршрута (вместе с её инструментом и материалами). Номера остальных операций выравниваются"
 def delete_route_operation(operation_id):
-    operation = _get_by_id(RouteOperation, operation_id, "операция маршрута")
-    route_id = operation.route_id
     try:
         with transaction.atomic():
+            route, operation = _lock_route_for_operation(operation_id)
+            if RouteOperationMaterial.objects.filter(source_operation_id=operation.id).exists():
+                raise ValueError("Операция используется как источник внутреннего ресурса. Сначала удалите или измените связь")
             operation.delete()
-            _renumber_route_operations(route_id)
+            _check_route_source_fk()
+            _renumber_route_operations(route.id)
     except DatabaseError as e:
         raise ValueError(_db_message(e)) from e
 
@@ -2078,62 +2122,104 @@ def _check_material_unit(product_id, unit_id):
             raise ValueError("Единица нормы не совпадает по размерности с единицей изделия")
     return unit_id
 
-"""Добавление материала или комплектующего в операцию. Норма расхода = quantity / per_quantity на единицу изделия маршрута.
-    Расходоваться может любое изделие каталога (в том числе полуфабрикат), кроме самого изделия маршрута"""
-def add_operation_material(operation_id, product_id, quantity, per_quantity=1, unit_id=None):
-    operation = _get_by_id(RouteOperation, operation_id, "операция маршрута")
-    route = Route.objects.get(id=operation.route_id)
+def _check_material_source(route, operation, product_id, source_operation_id):
+    if source_operation_id in (None, ""):
+        if product_id == route.product_id:
+            raise ValueError("Для собственного изделия маршрута укажите операцию-источник")
+        return None
+    if product_id != route.product_id:
+        raise ValueError("Операция-источник даёт промежуточное состояние изделия этого маршрута")
+    source = _get_by_id(RouteOperation, source_operation_id, "операция-источник")
+    if source.route_id != route.id or source.position_no >= operation.position_no:
+        raise ValueError("Источник должен быть более ранней операцией того же маршрута")
+    return source.id
+
+
+def add_operation_material(operation_id, product_id, quantity, per_quantity=1, unit_id=None,
+                           source_operation_id=None):
     product_id = _check_product_exists(product_id)
-
-    if product_id == route.product_id:
-        raise ValueError("Изделие не может расходоваться на собственном маршруте")
-
     quantity = _check_positive_decimal(quantity, "Норма")
     per_quantity = _check_positive_decimal(per_quantity, "На количество")
     unit_id = _check_material_unit(product_id, unit_id)
-
-    if RouteOperationMaterial.objects.filter(route_operation_id=operation.id, product_id=product_id).exists():
-        raise ValueError("Этот материал уже добавлен в операцию")
-
     try:
         with transaction.atomic():
-            item = RouteOperationMaterial(
+            route, operation = _lock_route_for_operation(operation_id)
+            source_operation_id = _check_material_source(route, operation, product_id, source_operation_id)
+            if RouteOperationMaterial.objects.filter(route_operation_id=operation.id, product_id=product_id).exists():
+                raise ValueError("Этот материал уже добавлен в операцию")
+            return RouteOperationMaterial.objects.create(
                 route_operation_id=operation.id,
                 product_id=product_id,
                 quantity=quantity,
                 per_quantity=per_quantity,
                 unit_id=unit_id,
+                source_operation_id=source_operation_id,
             )
-            item.save()
     except DatabaseError as e:
         raise ValueError(_db_message(e)) from e
-    return item
 
-"Изменение нормы расхода материала в операции"
-def update_operation_material(operation_material_id, quantity=None, per_quantity=None, unit_id=None):
+
+_SOURCE_NOT_GIVEN = object()
+
+
+def update_operation_material(operation_material_id, quantity=None, per_quantity=None, unit_id=None,
+                              product_id=None, source_operation_id=_SOURCE_NOT_GIVEN):
     item = _get_by_id(RouteOperationMaterial, operation_material_id, "материал операции")
+    try:
+        with transaction.atomic():
+            route, operation = _lock_route_for_operation(item.route_operation_id)
+            item = _get_by_id(RouteOperationMaterial, item.id, "материал операции")
+            if product_id is not None:
+                item.product_id = _check_product_exists(product_id)
+            if source_operation_id is _SOURCE_NOT_GIVEN:
+                source_operation_id = item.source_operation_id
+            item.source_operation_id = _check_material_source(route, operation, item.product_id, source_operation_id)
+            if quantity is not None:
+                item.quantity = _check_positive_decimal(quantity, "Норма")
+            if per_quantity is not None:
+                item.per_quantity = _check_positive_decimal(per_quantity, "На количество")
+            if unit_id is not None or product_id is not None:
+                item.unit_id = _check_material_unit(item.product_id, unit_id if unit_id is not None else item.unit_id)
+            if RouteOperationMaterial.objects.filter(route_operation_id=operation.id, product_id=item.product_id).exclude(id=item.id).exists():
+                raise ValueError("Этот материал уже добавлен в операцию")
+            item.save()
+            return item
+    except DatabaseError as e:
+        raise ValueError(_db_message(e)) from e
 
-    if quantity is not None:
-        item.quantity = _check_positive_decimal(quantity, "Норма")
-    if per_quantity is not None:
-        item.per_quantity = _check_positive_decimal(per_quantity, "На количество")
-    if unit_id is not None:
-        item.unit_id = _check_material_unit(item.product_id, unit_id)
 
-    item.save()
-    return item
-
-"Удаление материала из операции"
 def delete_operation_material(operation_material_id):
     item = _get_by_id(RouteOperationMaterial, operation_material_id, "материал операции")
-    item.delete()
+    try:
+        with transaction.atomic():
+            _lock_route_for_operation(item.route_operation_id)
+            _get_by_id(RouteOperationMaterial, item.id, "материал операции").delete()
+    except DatabaseError as e:
+        raise ValueError(_db_message(e)) from e
 
 #############################################ТЕХНОЛОГИЯ: АНАЛИЗ, НОРМЫ, КАЛЬКУЛЯЦИЯ#############################################
 
-"Анализ технологичности: все операции маршрутов изделия и его компонентов на всю глубину состава"
-def find_route_deep(product_id):
+def _route_calculation_args(product_id, quantity, route_no):
     product_id = _check_product_exists(product_id)
-    return _call_db_function("SELECT * FROM find_route_deep(%s)", [product_id])
+    quantity = _check_quantity(quantity)
+    if route_no in (None, ""):
+        route_no = None
+    else:
+        route_no = _check_positive_int(route_no, "Номер маршрута")
+        if not Route.objects.filter(product_id=product_id, route_no=route_no).exists():
+            raise ValueError("У изделия нет маршрута с указанным номером")
+    return [product_id, quantity, route_no]
+
+
+"Анализ технологичности: все операции маршрутов изделия и его компонентов на всю глубину состава"
+def find_route_deep(product_id, quantity=1, route_no=None):
+    args = _route_calculation_args(product_id, quantity, route_no)
+    return _call_db_function("SELECT * FROM find_route_deep(%s, %s, %s)", args)
+
+
+def find_no_route(product_id, route_no=None):
+    product_id, _, route_no = _route_calculation_args(product_id, 1, route_no)
+    return _call_db_function("SELECT * FROM find_no_route(%s, %s)", [product_id, route_no])
 
 "Нормы материалов одной операции на заданное количество изделий"
 def mr_q(operation_id, quantity=1):
@@ -2142,20 +2228,22 @@ def mr_q(operation_id, quantity=1):
     return _call_db_function("SELECT * FROM mr_q(%s, %s)", [operation.id, quantity])
 
 "Сводные нормы материалов по маршрутам изделия"
-def sum_mr(product_id, quantity=1):
-    product_id = _check_product_exists(product_id)
-    quantity = _check_quantity(quantity)
-    return _call_db_function("SELECT * FROM sum_mr(%s, %s)", [product_id, quantity])
+def sum_mr(product_id, quantity=1, route_no=None):
+    args = _route_calculation_args(product_id, quantity, route_no)
+    return _call_db_function("SELECT * FROM sum_mr(%s, %s, %s)", args)
+
+
+def route_operations_report(product_id, quantity=1, route_no=None):
+    args = _route_calculation_args(product_id, quantity, route_no)
+    return _call_db_function("SELECT * FROM route_operations_report(%s, %s, %s)", args)
 
 "Потребность в трудовых ресурсах на quantity изделий: часы и стоимость по профессиям"
-def calc_labor(product_id, quantity=1):
-    product_id = _check_product_exists(product_id)
-    quantity = _check_quantity(quantity)
-    return _call_db_function("SELECT * FROM calc_labor(%s, %s)", [product_id, quantity])
+def calc_labor(product_id, quantity=1, route_no=None):
+    args = _route_calculation_args(product_id, quantity, route_no)
+    return _call_db_function("SELECT * FROM calc_labor(%s, %s, %s)", args)
 
 "Калькуляция себестоимости на quantity изделий: материалы, труд, итого и на единицу"
-def calc_cost(product_id, quantity=1):
-    product_id = _check_product_exists(product_id)
-    quantity = _check_quantity(quantity)
-    rows = _call_db_function("SELECT * FROM calc_cost(%s, %s)", [product_id, quantity])
+def calc_cost(product_id, quantity=1, route_no=None):
+    args = _route_calculation_args(product_id, quantity, route_no)
+    rows = _call_db_function("SELECT * FROM calc_cost(%s, %s, %s)", args)
     return rows[0]
