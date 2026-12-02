@@ -273,6 +273,59 @@ class RouteOperationTool(models.Model):
         managed = False
 
 
+class ConfigurationTemplate(models.Model):
+    product = models.OneToOneField('Product', models.DO_NOTHING, primary_key=True, db_column='product_id')
+    parameters = models.JSONField()
+
+    class Meta:
+        managed = False
+        db_table = 'configuration_template'
+
+
+class ConfigurationRule(models.Model):
+    product = models.ForeignKey('Product', models.DO_NOTHING, db_column='product_id')
+    name = models.TextField()
+    expression = models.JSONField()
+
+    class Meta:
+        managed = False
+        db_table = 'configuration_rule'
+
+
+class ConfigurationVariant(models.Model):
+    product = models.ForeignKey('Product', models.DO_NOTHING, db_column='product_id')
+    parameters = models.JSONField()
+    created_at = models.DateTimeField()
+
+    class Meta:
+        managed = False
+        db_table = 'configuration_variant'
+
+
+class CustomerOrder(models.Model):
+    number = models.TextField(unique=True)
+    organization = models.TextField()
+    contact = models.TextField()
+    contact_info = models.TextField()
+    due_date = models.DateField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = False
+        db_table = 'customer_order'
+
+
+class CustomerOrderLine(models.Model):
+    order = models.ForeignKey(CustomerOrder, models.DO_NOTHING, db_column='order_id')
+    product = models.ForeignKey('Product', models.DO_NOTHING, db_column='product_id')
+    variant = models.ForeignKey(ConfigurationVariant, models.DO_NOTHING, db_column='variant_id', null=True, blank=True)
+    quantity = models.IntegerField()
+
+    class Meta:
+        managed = False
+        db_table = 'customer_order_line'
+
+
 class RouteOperationMaterial(models.Model):
     route_operation = models.ForeignKey(RouteOperation, on_delete=models.CASCADE,
                                         db_column='route_operation_id', related_name='materials')

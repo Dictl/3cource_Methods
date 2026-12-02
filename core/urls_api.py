@@ -108,6 +108,16 @@ urlpatterns = [
 
 ######################## маршрутная технология ##################################
 urlpatterns += [
+    path('configuration/<int:product_id>/', api_views.api_configuration, name='api_configuration'),
+    path('configuration/template/', api_views.api_save_configuration_template, name='api_save_configuration_template'),
+    path('configuration/rules/', api_views.api_configuration_rules, name='api_configuration_rules'),
+    path('configuration/check/', api_views.api_check_configuration, name='api_check_configuration'),
+    path('configuration/variants/', api_views.api_create_configuration_variant, name='api_create_configuration_variant'),
+    path('orders/', api_views.api_orders, name='api_orders'),
+    path('orders/create/', api_views.api_create_order, name='api_create_order'),
+    path('orders/<int:order_id>/', api_views.api_order_detail, name='api_order_detail'),
+    path('orders/<int:order_id>/lines/', api_views.api_order_lines, name='api_order_lines'),
+    path('orders/lines/<int:line_id>/', api_views.api_order_line_detail, name='api_order_line_detail'),
     path('routes/products/', api_views.api_routable_products, name='api_routable_products'),
     path('routes/', api_views.api_routes, name='api_routes'),
     path('routes/create/', api_views.api_create_route, name='api_create_route'),

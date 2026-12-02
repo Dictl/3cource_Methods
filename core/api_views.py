@@ -1,4 +1,5 @@
 import json
+from datetime import date
 from decimal import Decimal
 from django.shortcuts import get_object_or_404
 from django.http import JsonResponse
@@ -6,7 +7,8 @@ from django.views.decorators.http import require_http_methods
 from core.models import (
     ClassifierNode, Product, EnumDefinition, EnumValue, ProductAttributeValue,
     ParameterDefinition, ProductParameterValue, ParameterNumericConstraint,
-    Unit, UnitDimension
+    Unit, UnitDimension, ConfigurationTemplate, ConfigurationRule,
+    ConfigurationVariant, CustomerOrder, CustomerOrderLine
 )
 from django.db import connection, DatabaseError
 from django.views.decorators.csrf import csrf_exempt
@@ -97,6 +99,185 @@ def _parse_json(request):
         return json.loads(request.body.decode("utf-8"))
     except (TypeError, ValueError):
         raise ValueError("Некорректный JSON")
+
+
+def _order_date(value):
+    if value is None or value == "":
+        return None
+    try:
+        return date.fromisoformat(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Укажите дату в формате ГГГГ-ММ-ДД") from exc
+
+
+def _order_quantity(value):
+    if type(value) is not int or not 0 < value <= 2147483647:
+        raise ValueError("Количество должно быть положительным целым числом")
+    return value
+
+
+def _order_line_data(line):
+    return {"id": line.id, "product_id": line.product_id, "product_name": line.product.name,
+            "variant_id": line.variant_id, "parameters": line.variant.parameters if line.variant_id else None,
+            "quantity": line.quantity}
+
+
+def _order_data(order, include_lines=False):
+    data = {"id": order.id, "number": order.number, "organization": order.organization,
+            "contact": order.contact, "contact_info": order.contact_info,
+            "due_date": order.due_date.isoformat() if order.due_date else None,
+            "created_at": order.created_at.isoformat()}
+    if include_lines:
+        data["lines"] = [_order_line_data(line) for line in order.customerorderline_set.select_related("product", "variant").order_by("id")]
+    return data
+
+
+@require_http_methods(["GET"])
+def api_configuration(request, product_id):
+    template = ConfigurationTemplate.objects.filter(product_id=product_id).first()
+    rules = list(ConfigurationRule.objects.filter(product_id=product_id).values("id", "name", "expression"))
+    return JsonResponse({"ok": True, "data": {"template": template.parameters if template else [], "has_template": template is not None, "rules": rules}})
+
+
+@require_http_methods(["POST"])
+def api_save_configuration_template(request):
+    try:
+        payload = _parse_json(request)
+        product_id = int(payload["product_id"])
+        Product.objects.get(pk=product_id)
+        parameters = payload["parameters"]
+        if not isinstance(parameters, list):
+            raise ValueError("Параметры должны быть списком")
+        keys = set()
+        for parameter in parameters:
+            if not isinstance(parameter, dict) or not parameter.get("key") or not parameter.get("label"):
+                raise ValueError("У каждого параметра должны быть ключ и название")
+            if parameter["key"] in keys:
+                raise ValueError("Ключи параметров должны быть уникальны")
+            if parameter.get("type") not in ("number", "integer", "text", "enum", "boolean"):
+                raise ValueError("Неизвестный тип параметра")
+            if parameter["type"] == "enum" and not isinstance(parameter.get("choices"), list):
+                raise ValueError("Для перечисления задайте список вариантов")
+            keys.add(parameter["key"])
+        ConfigurationTemplate.objects.update_or_create(product_id=product_id, defaults={"parameters": parameters})
+        return JsonResponse({"ok": True, "data": parameters})
+    except (ValueError, TypeError, KeyError, Product.DoesNotExist, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
+
+
+@require_http_methods(["GET", "POST"])
+def api_configuration_rules(request):
+    if request.method == "GET":
+        product_id = request.GET.get("product_id")
+        rules = ConfigurationRule.objects.filter(product_id=product_id).values("id", "name", "expression")
+        return JsonResponse({"ok": True, "data": list(rules)})
+    try:
+        payload = _parse_json(request)
+        product_id = int(payload["product_id"])
+        Product.objects.get(pk=product_id)
+        name, expression = payload["name"].strip(), payload["expression"]
+        if not name or not isinstance(expression, dict):
+            raise ValueError("Нужны название и JSON-выражение правила")
+        rule = ConfigurationRule.objects.create(product_id=product_id, name=name, expression=expression)
+        return JsonResponse({"ok": True, "data": {"id": rule.id, "name": rule.name, "expression": rule.expression}})
+    except (ValueError, TypeError, AttributeError, KeyError, Product.DoesNotExist, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
+
+
+@require_http_methods(["POST"])
+def api_check_configuration(request):
+    try:
+        payload = _parse_json(request)
+        product_id, parameters = int(payload["product_id"]), payload["parameters"]
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT check_constraints(%s, %s::jsonb)", [product_id, json.dumps(parameters)])
+            valid = cursor.fetchone()[0]
+        return JsonResponse({"ok": True, "data": {"valid": valid}})
+    except (ValueError, KeyError, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
+
+
+@require_http_methods(["POST"])
+def api_create_configuration_variant(request):
+    try:
+        payload = _parse_json(request)
+        product_id, parameters = int(payload["product_id"]), payload["parameters"]
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT create_variant(%s, %s::jsonb)", [product_id, json.dumps(parameters)])
+            variant_id = cursor.fetchone()[0]
+        return JsonResponse({"ok": True, "data": {"id": variant_id}})
+    except (ValueError, KeyError, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
+
+
+@require_http_methods(["GET"])
+def api_orders(request):
+    return JsonResponse({"ok": True, "data": [_order_data(order) for order in CustomerOrder.objects.order_by("-created_at")]})
+
+
+@require_http_methods(["POST"])
+def api_create_order(request):
+    try:
+        payload = _parse_json(request)
+        number = payload["number"].strip()
+        if not number:
+            raise ValueError("Укажите номер заказа")
+        order = CustomerOrder.objects.create(number=number, organization=payload.get("organization", ""),
+            contact=payload.get("contact", ""), contact_info=payload.get("contact_info", ""),
+            due_date=_order_date(payload.get("due_date")))
+        return JsonResponse({"ok": True, "data": _order_data(order, True)})
+    except (ValueError, KeyError, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
+
+
+@require_http_methods(["GET", "PUT"])
+def api_order_detail(request, order_id):
+    order = get_object_or_404(CustomerOrder, pk=order_id)
+    if request.method == "GET":
+        return JsonResponse({"ok": True, "data": _order_data(order, True)})
+    try:
+        payload = _parse_json(request)
+        for key in ("number", "organization", "contact", "contact_info", "due_date"):
+            if key in payload:
+                setattr(order, key, _order_date(payload[key]) if key == "due_date" else payload[key])
+        order.save()
+        return JsonResponse({"ok": True, "data": _order_data(order, True)})
+    except (ValueError, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
+
+
+@require_http_methods(["POST"])
+def api_order_lines(request, order_id):
+    try:
+        payload = _parse_json(request)
+        order = CustomerOrder.objects.get(pk=order_id)
+        product_id = int(payload["product_id"])
+        product = Product.objects.get(pk=product_id)
+        quantity = _order_quantity(payload["quantity"])
+        variant_id = payload.get("variant_id") or None
+        template_exists = ConfigurationTemplate.objects.filter(product_id=product_id).exists()
+        if template_exists and not variant_id:
+            raise ValueError("Для типового изделия создайте вариант исполнения")
+        line = CustomerOrderLine.objects.create(order=order, product=product, variant_id=variant_id, quantity=quantity)
+        return JsonResponse({"ok": True, "data": _order_line_data(line)})
+    except (ValueError, KeyError, CustomerOrder.DoesNotExist, Product.DoesNotExist, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
+
+
+@require_http_methods(["PUT", "DELETE"])
+def api_order_line_detail(request, line_id):
+    line = get_object_or_404(CustomerOrderLine.objects.select_related("product", "variant"), pk=line_id)
+    if request.method == "DELETE":
+        line.delete()
+        return JsonResponse({"ok": True})
+    try:
+        payload = _parse_json(request)
+        if "quantity" in payload:
+            line.quantity = _order_quantity(payload["quantity"])
+        line.save()
+        return JsonResponse({"ok": True, "data": _order_line_data(line)})
+    except (ValueError, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
 
 
 def _serialize_product(product):

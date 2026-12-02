@@ -11,8 +11,8 @@ from django.db.migrations.recorder import MigrationRecorder
 
 SCHEMA_FILE = settings.BASE_DIR / 'schema.sql'
 # Схема v5 уже содержала функции v6, а патч v6 не менял отметку версии.
-CURRENT_SCHEMA_VERSION = 9
-COMPATIBLE_SCHEMA_VERSIONS = {5, 6, 7, 8, CURRENT_SCHEMA_VERSION}
+CURRENT_SCHEMA_VERSION = 10
+COMPATIBLE_SCHEMA_VERSIONS = {5, 6, 7, 8, 9, CURRENT_SCHEMA_VERSION}
 
 
 def _log(msg):
@@ -61,8 +61,11 @@ def ensure_schema():
                 )
             if version < CURRENT_SCHEMA_VERSION:
                 schema = SCHEMA_FILE.read_text(encoding='utf-8')
-                route_upgrade = schema.split('-- ROUTE_V9_FUNCTIONS_BEGIN', 1)[1].split('-- ROUTE_V9_FUNCTIONS_END', 1)[0]
-                cur.execute(route_upgrade)
+                if version < 9:
+                    route_upgrade = schema.split('-- ROUTE_V9_FUNCTIONS_BEGIN', 1)[1].split('-- ROUTE_V9_FUNCTIONS_END', 1)[0]
+                    cur.execute(route_upgrade)
+                configuration_upgrade = schema.split('-- CONFIGURATION_V10_BEGIN', 1)[1].split('-- CONFIGURATION_V10_END', 1)[0]
+                cur.execute(configuration_upgrade)
                 cur.execute('UPDATE schema_version SET version = %s', [CURRENT_SCHEMA_VERSION])
             return
 

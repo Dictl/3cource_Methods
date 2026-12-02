@@ -6,6 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Классификатор изделий</title>
     <link rel="stylesheet" href="{% static 'css/style.css' %}?v=202611180100">
+    <link rel="stylesheet" href="{% static 'css/order-print.css' %}">
 </head>
 <body>
     {% csrf_token %}
@@ -23,6 +24,7 @@
             <button type="button" class="tab-btn active" data-tab="catalog">Каталог</button>
             <button type="button" class="tab-btn" data-tab="bom">Спецификация (BOM)</button>
             <button type="button" class="tab-btn" data-tab="route">Маршрут (техпроцесс)</button>
+            <button type="button" class="tab-btn" data-tab="configurator">Конфигуратор</button>
             <button type="button" class="tab-btn" data-tab="refs">Справочники</button>
         </nav>
     </header>
@@ -180,6 +182,45 @@
             <p class="hint">Материалы спецификации и маршрута суммируются. Один и тот же фактический расход не следует вводить в обе группы: он будет учтён дважды.</p>
             <div id="routeCost"></div>
         </div>
+    </section>
+
+    <!-- ======================= КОНФИГУРАТОР И ЗАКАЗЫ ======================= -->
+    <section id="tab-configurator" class="tab" hidden>
+        <h2>Конфигуратор изделий и заказы</h2>
+        <div class="form-row">
+            <label for="configProductSelect">Изделие:</label>
+            <select id="configProductSelect"><option value="">— Выберите изделие —</option></select>
+            <button id="configSaveTemplate" type="button">Сохранить шаблон параметров</button>
+            <button id="configAddParameter" type="button">Добавить параметр</button>
+        </div>
+        <div id="configParameters"></div>
+        <h3>Правила конфигурации</h3>
+        <p class="hint">Выражение правила — JSON по формату: {"op":"gte","args":[{"param":"width"},{"const":1}]}. Поддерживаются логические и арифметические операции.</p>
+        <form id="configRuleForm" class="form-row">
+            <input id="configRuleName" placeholder="Название ограничения" required>
+            <input id="configRuleExpression" placeholder='{"op":"gte","args":[{"param":"width"},{"const":1}]}' required>
+            <button type="submit">Добавить правило</button>
+        </form>
+        <div id="configRules"></div>
+        <h3>Проверка и варианты исполнения</h3>
+        <div id="configCheck" class="form-row"><button id="configValidate" type="button">Проверить конфигурацию</button><button id="configCreateVariant" type="button">Создать вариант</button></div>
+        <h3>Заказ</h3>
+        <form id="orderForm" class="form-row">
+            <input id="orderNumber" placeholder="Номер заказа" required>
+            <input id="orderOrganization" placeholder="Организация">
+            <input id="orderContact" placeholder="Контактное лицо">
+            <input id="orderContactInfo" placeholder="Телефон или e-mail">
+            <input id="orderDueDate" type="date">
+            <button type="submit">Создать заказ</button>
+        </form>
+        <div class="form-row">
+            <label for="orderSelect">Текущий заказ:</label><select id="orderSelect"><option value="">— Выберите заказ —</option></select>
+            <label for="orderProductSelect">Добавить изделие:</label><select id="orderProductSelect"><option value="">— Выберите изделие —</option></select>
+            <label for="orderQuantity">Количество:</label><input id="orderQuantity" type="number" min="1" step="1" value="1">
+            <button id="orderAddLine" type="button">Проверить и добавить конфигурацию</button>
+        </div>
+        <div id="orderLines"></div>
+        <div id="ordersList"></div>
     </section>
 
     <!-- ======================= СПРАВОЧНИКИ ======================= -->
@@ -383,10 +424,13 @@
         </form>
     </div>
 
+    <article id="orderPrintDocument" aria-label="Печатная форма заказа"></article>
+
     <script src="{% static 'js/common.js' %}?v=202611080037"></script>
     <script src="{% static 'js/home.js' %}?v=202611080326"></script>
     <script src="{% static 'js/bom.js' %}?v=202611072219"></script>
     <script src="{% static 'js/route.js' %}?v=202611210700"></script>
+    <script src="{% static 'js/configurator.js' %}?v=202611290001"></script>
     <script src="{% static 'js/refs.js' %}?v=202611080046"></script>
     <script src="{% static 'js/refs_process.js' %}?v=202611180001"></script>
     <script>
