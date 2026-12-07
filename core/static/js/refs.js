@@ -23,6 +23,7 @@ tabLoaders.refs = function () {
             var nodes = results[2];
             var params = results[3];
             var enums = results[4];
+            loadConfigurationFunctions();
 
             var classOptions = '<option value="">Класс</option>';
             nodes.forEach(function (n) {

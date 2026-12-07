@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import date
 from decimal import Decimal
 from django.shortcuts import get_object_or_404
@@ -8,10 +9,11 @@ from core.models import (
     ClassifierNode, Product, EnumDefinition, EnumValue, ProductAttributeValue,
     ParameterDefinition, ProductParameterValue, ParameterNumericConstraint,
     Unit, UnitDimension, ConfigurationTemplate, ConfigurationRule,
-    ConfigurationVariant, CustomerOrder, CustomerOrderLine
+    ConfigurationFunction, ConfigurationVariant, CustomerOrder, CustomerOrderLine
 )
-from django.db import connection, DatabaseError
+from django.db import connection, DatabaseError, transaction
 from django.views.decorators.csrf import csrf_exempt
+from django.db.models import Count
 
 from .service import (
     add_category,
@@ -101,19 +103,50 @@ def _parse_json(request):
         raise ValueError("Некорректный JSON")
 
 
-def _order_date(value):
+def _order_date(value, required=True):
     if value is None or value == "":
+        if required:
+            raise ValueError("Укажите срок изготовления")
         return None
     try:
-        return date.fromisoformat(value)
+        result = date.fromisoformat(value)
     except (TypeError, ValueError) as exc:
         raise ValueError("Укажите дату в формате ГГГГ-ММ-ДД") from exc
+    if result < date.today():
+        raise ValueError("Срок изготовления не может быть раньше сегодняшней даты")
+    return result
 
 
 def _order_quantity(value):
     if type(value) is not int or not 0 < value <= 2147483647:
         raise ValueError("Количество должно быть положительным целым числом")
     return value
+
+
+def _validate_order_contact(contact_info):
+    value = (contact_info or "").strip()
+    if not value:
+        raise ValueError("Укажите телефон или e-mail")
+    email = re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value)
+    phone_digits = re.sub(r"\D", "", value)
+    phone = bool(re.fullmatch(r"[\d\s()+-]+", value)) and 10 <= len(phone_digits) <= 15
+    if not email and not phone:
+        raise ValueError("Укажите корректный телефон или e-mail")
+    return value
+
+
+def _next_order_number():
+    year = date.today().year
+    prefix = "ЗК-%d-" % year
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ["customer-order-number-" + str(year)])
+        cursor.execute("SELECT number FROM customer_order WHERE number LIKE %s", [prefix + "%"])
+        maximum = 0
+        for (number,) in cursor.fetchall():
+            match = re.fullmatch(re.escape(prefix) + r"(\d{4,})", number)
+            if match:
+                maximum = max(maximum, int(match.group(1)))
+    return prefix + str(maximum + 1).zfill(4)
 
 
 def _order_line_data(line):
@@ -136,7 +169,170 @@ def _order_data(order, include_lines=False):
 def api_configuration(request, product_id):
     template = ConfigurationTemplate.objects.filter(product_id=product_id).first()
     rules = list(ConfigurationRule.objects.filter(product_id=product_id).values("id", "name", "expression"))
-    return JsonResponse({"ok": True, "data": {"template": template.parameters if template else [], "has_template": template is not None, "rules": rules}})
+    functions = list(ConfigurationFunction.objects.order_by("id").values("id", "name", "arguments", "return_type", "expression"))
+    return JsonResponse({"ok": True, "data": {"template": template.parameters if template else [], "has_template": template is not None, "rules": rules, "functions": functions}})
+
+
+_CONFIGURATION_TYPES = {"number": "number", "integer": "number", "text": "text",
+                        "enum": "text", "boolean": "boolean"}
+_CONFIGURATION_FUNCTION_TYPES = {"number", "integer", "text", "boolean"}
+
+
+def _configuration_function_map():
+    return {
+        row["id"]: row for row in ConfigurationFunction.objects.all()
+        .values("id", "name", "arguments", "return_type", "expression")
+    }
+
+
+def _validate_configuration_expression(expression, parameters, functions, formal_arguments=None, depth=0, allow_parameters=True):
+    if depth > 32 or not isinstance(expression, dict):
+        raise ValueError("Некорректное или слишком вложенное выражение")
+    formal_arguments = formal_arguments or {}
+    if set(expression) == {"param"}:
+        key = expression["param"]
+        if not allow_parameters or not isinstance(key, str) or key not in parameters:
+            raise ValueError("Выражение содержит неизвестный параметр")
+        return _CONFIGURATION_TYPES[parameters[key]]
+    if set(expression) == {"arg"}:
+        key = expression["arg"]
+        if not isinstance(key, str) or key not in formal_arguments:
+            raise ValueError("Выражение содержит неизвестный формальный аргумент")
+        return _CONFIGURATION_TYPES[formal_arguments[key]]
+    if set(expression) == {"const"}:
+        value = expression["const"]
+        if isinstance(value, bool):
+            return "boolean"
+        if isinstance(value, (int, float)):
+            return "number"
+        if isinstance(value, str):
+            return "text"
+        if isinstance(value, list) and all(isinstance(item, (str, int, float, bool)) for item in value):
+            return "list"
+        raise ValueError("Константа должна быть числом, строкой, логическим значением или списком")
+    if set(expression) == {"call", "args"}:
+        try:
+            function = functions[int(expression["call"])]
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("Вызвана неизвестная функция ограничения")
+        actuals = expression["args"]
+        formals = function["arguments"]
+        if not isinstance(actuals, list) or len(actuals) != len(formals):
+            raise ValueError("Неверное количество аргументов функции «%s»" % function["name"])
+        for actual, formal in zip(actuals, formals):
+            actual_type = _validate_configuration_expression(actual, parameters, functions, formal_arguments, depth + 1, allow_parameters)
+            if actual_type != _CONFIGURATION_TYPES[formal["type"]]:
+                raise ValueError("Неверный тип аргумента «%s» функции «%s»" % (formal["label"], function["name"]))
+        return function["return_type"]
+    if set(expression) != {"op", "args"} or not isinstance(expression["op"], str) or not isinstance(expression["args"], list):
+        raise ValueError("Укажите параметр, константу, аргумент или операцию")
+    op, args = expression["op"], expression["args"]
+    arities = {"and": (2, None), "or": (2, None), "min": (2, None), "max": (2, None),
+               "not": (1, 1), "abs": (1, 1), "eq": (2, 2), "ne": (2, 2),
+               "gt": (2, 2), "gte": (2, 2), "lt": (2, 2), "lte": (2, 2),
+               "in": (2, 2), "add": (2, 2), "sub": (2, 2), "mul": (2, 2),
+               "div": (2, 2), "if": (3, 3), "ratio_in_range": (4, 4)}
+    if op not in arities or len(args) < arities[op][0] or (arities[op][1] is not None and len(args) > arities[op][1]):
+        raise ValueError("Неизвестная операция или неверное количество аргументов")
+    types = [_validate_configuration_expression(arg, parameters, functions, formal_arguments, depth + 1, allow_parameters) for arg in args]
+    if op in ("and", "or", "not"):
+        if any(value != "boolean" for value in types):
+            raise ValueError("Логические операции требуют логические аргументы")
+        return "boolean"
+    if op in ("eq", "ne"):
+        if types[0] != types[1] or types[0] == "list":
+            raise ValueError("Сравниваемые значения должны иметь одинаковый скалярный тип")
+        return "boolean"
+    if op in ("gt", "gte", "lt", "lte", "add", "sub", "mul", "div", "min", "max", "abs", "ratio_in_range"):
+        if any(value != "number" for value in types):
+            raise ValueError("Арифметические операции требуют числовые аргументы")
+        return "boolean" if op in ("gt", "gte", "lt", "lte", "ratio_in_range") else "number"
+    if op == "in":
+        if types[1] != "list" or types[0] == "list":
+            raise ValueError("Для операции «входит в» укажите список констант")
+        list_value = args[1].get("const") if isinstance(args[1], dict) else None
+        if not isinstance(list_value, list) or any(
+            ("boolean" if isinstance(item, bool) else
+             "number" if isinstance(item, (int, float)) else
+             "text" if isinstance(item, str) else None) != types[0]
+            for item in list_value
+        ):
+            raise ValueError("Значения списка должны совпадать по типу с проверяемым значением")
+        return "boolean"
+    if op == "if":
+        if types[0] != "boolean" or types[1] != types[2]:
+            raise ValueError("Для «если» нужны логическое условие и варианты одного типа")
+        return types[1]
+    raise ValueError("Неизвестная операция")
+
+
+def _configuration_call_ids(expression):
+    if isinstance(expression, list):
+        for item in expression:
+            yield from _configuration_call_ids(item)
+    elif isinstance(expression, dict):
+        if "call" in expression:
+            try:
+                yield int(expression["call"])
+            except (TypeError, ValueError):
+                return
+        for value in expression.values():
+            yield from _configuration_call_ids(value)
+
+
+def _validate_configuration_function_graph(functions):
+    dependencies = {
+        function_id: set(_configuration_call_ids(function["expression"]))
+        for function_id, function in functions.items()
+    }
+    visiting, visited = set(), set()
+
+    def visit(function_id):
+        if function_id in visiting:
+            raise ValueError("Обнаружена циклическая зависимость пользовательских функций")
+        if function_id in visited:
+            return
+        if function_id not in functions:
+            raise ValueError("Функция ссылается на несуществующую функцию")
+        visiting.add(function_id)
+        for dependency in dependencies[function_id]:
+            visit(dependency)
+        visiting.remove(function_id)
+        visited.add(function_id)
+
+    for function_id in functions:
+        visit(function_id)
+
+
+def _configuration_parameter_types(product_id):
+    template = ConfigurationTemplate.objects.filter(product_id=product_id).first()
+    if template is None:
+        raise ValueError("Сначала сохраните шаблон параметров изделия")
+    return {item["key"]: item["type"] for item in template.parameters}
+
+
+def _validate_configuration_arguments(arguments):
+    if not isinstance(arguments, list):
+        raise ValueError("Формальные аргументы должны быть списком")
+    keys = set()
+    for argument in arguments:
+        if not isinstance(argument, dict):
+            raise ValueError("Некорректное описание формального аргумента")
+        key, label, kind = argument.get("key"), argument.get("label"), argument.get("type")
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or key in keys:
+            raise ValueError("Ключи аргументов должны быть уникальными и состоять из латиницы, цифр и _")
+        if not isinstance(label, str) or not label.strip() or kind not in _CONFIGURATION_FUNCTION_TYPES:
+            raise ValueError("Для аргумента укажите название и поддерживаемый тип")
+        keys.add(key)
+
+
+def _validate_configuration_function_body(expression, arguments, return_type, functions):
+    if return_type not in {"boolean", "number", "text"}:
+        raise ValueError("Неизвестный тип результата функции")
+    formal_types = {argument["key"]: argument["type"] for argument in arguments}
+    body_type = _validate_configuration_expression(expression, {}, functions, formal_types, allow_parameters=False)
+    if body_type != _CONFIGURATION_TYPES[return_type]:
+        raise ValueError("Тип выражения функции не совпадает с объявленным типом результата")
 
 
 @require_http_methods(["POST"])
@@ -178,9 +374,136 @@ def api_configuration_rules(request):
         name, expression = payload["name"].strip(), payload["expression"]
         if not name or not isinstance(expression, dict):
             raise ValueError("Нужны название и JSON-выражение правила")
+        result_type = _validate_configuration_expression(
+            expression, _configuration_parameter_types(product_id), _configuration_function_map()
+        )
+        if result_type != "boolean":
+            raise ValueError("Правило должно возвращать логическое значение")
+        if ConfigurationRule.objects.filter(product_id=product_id, name__iexact=name).exists():
+            raise ValueError("Правило с таким названием уже существует для этого изделия")
         rule = ConfigurationRule.objects.create(product_id=product_id, name=name, expression=expression)
         return JsonResponse({"ok": True, "data": {"id": rule.id, "name": rule.name, "expression": rule.expression}})
     except (ValueError, TypeError, AttributeError, KeyError, Product.DoesNotExist, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
+
+
+@require_http_methods(["PUT", "DELETE"])
+def api_configuration_rule_detail(request, rule_id):
+    rule = ConfigurationRule.objects.filter(pk=rule_id).first()
+    if rule is None:
+        return _json_error("Правило не найдено", 404)
+    if request.method == "DELETE":
+        try:
+            rule.delete()
+        except DatabaseError as e:
+            return _json_error(_db_message(e))
+        return JsonResponse({"ok": True})
+
+    try:
+        payload = _parse_json(request)
+        name = payload["name"].strip()
+        expression = payload["expression"]
+        if not name or not isinstance(expression, dict):
+            raise ValueError("Нужны название и JSON-выражение правила")
+        result_type = _validate_configuration_expression(
+            expression, _configuration_parameter_types(rule.product_id), _configuration_function_map()
+        )
+        if result_type != "boolean":
+            raise ValueError("Правило должно возвращать логическое значение")
+        if ConfigurationRule.objects.filter(product_id=rule.product_id, name__iexact=name).exclude(pk=rule_id).exists():
+            raise ValueError("Правило с таким названием уже существует для этого изделия")
+        rule.name = name
+        rule.expression = expression
+        rule.save(update_fields=["name", "expression"])
+        return JsonResponse({"ok": True, "data": {"id": rule.id, "name": rule.name, "expression": rule.expression}})
+    except (ValueError, TypeError, AttributeError, KeyError, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
+
+
+@require_http_methods(["GET", "POST"])
+def api_configuration_functions(request):
+    if request.method == "GET":
+        functions = ConfigurationFunction.objects.order_by("id")
+        return JsonResponse({"ok": True, "data": list(functions.values("id", "name", "arguments", "return_type", "expression"))})
+    try:
+        payload = _parse_json(request)
+        functions = _configuration_function_map()
+        name = payload["name"].strip()
+        arguments, return_type, expression = payload["arguments"], payload["return_type"], payload["expression"]
+        if not name or not isinstance(expression, dict):
+            raise ValueError("Укажите название и выражение функции")
+        if ConfigurationFunction.objects.filter(name__iexact=name).exists():
+            raise ValueError("Функция с таким названием уже существует в библиотеке")
+        _validate_configuration_arguments(arguments)
+        _validate_configuration_function_body(expression, arguments, return_type, functions)
+        function = ConfigurationFunction.objects.create(
+            name=name, arguments=arguments, return_type=return_type, expression=expression
+        )
+        return JsonResponse({"ok": True, "data": {
+            "id": function.id, "name": function.name, "arguments": function.arguments,
+            "return_type": function.return_type, "expression": function.expression
+        }})
+    except (ValueError, TypeError, AttributeError, KeyError, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
+
+
+@require_http_methods(["PUT", "DELETE"])
+def api_configuration_function_detail(request, function_id):
+    function = ConfigurationFunction.objects.filter(pk=function_id).first()
+    if function is None:
+        return _json_error("Функция не найдена", 404)
+    if request.method == "DELETE":
+        functions = _configuration_function_map()
+        used_by_rules = any(
+            function_id in set(_configuration_call_ids(rule["expression"]))
+            for rule in ConfigurationRule.objects.values("expression")
+        )
+        used_by_functions = any(
+            function_id in set(_configuration_call_ids(other["expression"]))
+            for other_id, other in functions.items() if other_id != function_id
+        )
+        if used_by_rules or used_by_functions:
+            return _json_error("Нельзя удалить функцию, пока она используется в правилах или других функциях")
+        try:
+            function.delete()
+        except DatabaseError as e:
+            return _json_error(_db_message(e))
+        return JsonResponse({"ok": True})
+
+    try:
+        payload = _parse_json(request)
+        name = payload["name"].strip()
+        arguments, return_type, expression = payload["arguments"], payload["return_type"], payload["expression"]
+        if not name or not isinstance(expression, dict):
+            raise ValueError("Укажите название и выражение функции")
+        if ConfigurationFunction.objects.filter(name__iexact=name).exclude(pk=function_id).exists():
+            raise ValueError("Функция с таким названием уже существует в библиотеке")
+        _validate_configuration_arguments(arguments)
+        signature_used = (
+            any(function_id in set(_configuration_call_ids(rule["expression"]))
+                for rule in ConfigurationRule.objects.values("expression"))
+        ) or any(
+            function_id in set(_configuration_call_ids(other["expression"]))
+            for other_id, other in _configuration_function_map().items()
+            if other_id != function_id
+        )
+        if signature_used and (arguments != function.arguments or return_type != function.return_type):
+            raise ValueError("Нельзя менять аргументы или тип результата функции, пока она используется")
+        functions = _configuration_function_map()
+        functions[function_id] = {
+            "id": function_id, "name": name, "arguments": arguments,
+            "return_type": return_type, "expression": expression
+        }
+        _validate_configuration_function_body(expression, arguments, return_type, functions)
+        _validate_configuration_function_graph(functions)
+        function.name, function.arguments = name, arguments
+        function.return_type, function.expression = return_type, expression
+        function.save(update_fields=["name", "arguments", "return_type", "expression"])
+        return JsonResponse({"ok": True, "data": {
+            "id": function.id, "name": function.name, "arguments": function.arguments,
+            "return_type": function.return_type, "expression": function.expression
+        }})
+    except (ValueError, TypeError, AttributeError, KeyError, DatabaseError) as e:
         return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
 
 
@@ -197,8 +520,29 @@ def api_check_configuration(request):
         return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
 
 
-@require_http_methods(["POST"])
+@require_http_methods(["GET", "POST"])
 def api_create_configuration_variant(request):
+    if request.method == "GET":
+        try:
+            product_id = int(request.GET["product_id"])
+            Product.objects.get(pk=product_id)
+        except KeyError:
+            return _json_error("Укажите изделие")
+        except ValueError:
+            return _json_error("Некорректный идентификатор изделия")
+        except Product.DoesNotExist:
+            return _json_error("Изделие не найдено", 404)
+        variants = ConfigurationVariant.objects.filter(product_id=product_id).order_by("-created_at", "-id")
+        used_variant_ids = set(CustomerOrderLine.objects.filter(
+            variant__product_id=product_id
+        ).values_list("variant_id", flat=True))
+        return JsonResponse({"ok": True, "data": [{
+            "id": variant.id,
+            "parameters": variant.parameters,
+            "created_at": variant.created_at.isoformat(),
+            "used_in_order": variant.id in used_variant_ids,
+        } for variant in variants]})
+
     try:
         payload = _parse_json(request)
         product_id, parameters = int(payload["product_id"]), payload["parameters"]
@@ -210,36 +554,113 @@ def api_create_configuration_variant(request):
         return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
 
 
+@require_http_methods(["DELETE"])
+def api_delete_configuration_variant(request, variant_id):
+    try:
+        variant = ConfigurationVariant.objects.filter(pk=variant_id).first()
+        if variant is None:
+            return _json_error("Вариант исполнения не найден", 404)
+        if CustomerOrderLine.objects.filter(variant_id=variant_id).exists():
+            return _json_error("Нельзя удалить вариант: он используется в заказе")
+        variant.delete()
+    except DatabaseError as e:
+        return _json_error(_db_message(e))
+    return JsonResponse({"ok": True})
+
+
+"Список типовых изделий: сколько у каждого параметров, правил и созданных вариантов"
+@require_http_methods(["GET"])
+def api_configuration_templates(request):
+    rule_counts = dict(ConfigurationRule.objects.values_list("product_id").annotate(n=Count("id")))
+    variant_counts = dict(ConfigurationVariant.objects.values_list("product_id").annotate(n=Count("id")))
+    templates = ConfigurationTemplate.objects.select_related("product").order_by("product__name")
+    data = [{
+        "product_id": t.product_id,
+        "product_name": t.product.name,
+        "designation": t.product.designation,
+        "parameters_count": len(t.parameters) if isinstance(t.parameters, list) else 0,
+        "rules_count": rule_counts.get(t.product_id, 0),
+        "variants_count": variant_counts.get(t.product_id, 0),
+    } for t in templates]
+    return JsonResponse({"ok": True, "data": data})
+
+
+"Удалить шаблон изделия вместе с его правилами (правила удаляет БД каскадом). Если по шаблону есть варианты — отказ"
+@require_http_methods(["DELETE"])
+def api_delete_configuration_template(request, product_id):
+    template = ConfigurationTemplate.objects.filter(product_id=product_id).first()
+    if template is None:
+        return _json_error("Шаблон не найден", 404)
+    variants = ConfigurationVariant.objects.filter(product_id=product_id).count()
+    if variants:
+        return _json_error("Нельзя удалить шаблон: по нему создано вариантов исполнения — %d" % variants)
+    try:
+        template.delete()
+    except DatabaseError as e:
+        return _json_error(_db_message(e))
+    return JsonResponse({"ok": True})
 @require_http_methods(["GET"])
 def api_orders(request):
     return JsonResponse({"ok": True, "data": [_order_data(order) for order in CustomerOrder.objects.order_by("-created_at")]})
+
+
+@require_http_methods(["GET"])
+def api_next_order_number(request):
+    try:
+        return JsonResponse({"ok": True, "data": {"number": _next_order_number()}})
+    except DatabaseError as e:
+        return _json_error(_db_message(e))
 
 
 @require_http_methods(["POST"])
 def api_create_order(request):
     try:
         payload = _parse_json(request)
-        number = payload["number"].strip()
-        if not number:
-            raise ValueError("Укажите номер заказа")
-        order = CustomerOrder.objects.create(number=number, organization=payload.get("organization", ""),
-            contact=payload.get("contact", ""), contact_info=payload.get("contact_info", ""),
-            due_date=_order_date(payload.get("due_date")))
+        contact_info = _validate_order_contact(payload.get("contact_info", ""))
+        organization = (payload.get("organization") or "").strip()
+        contact = (payload.get("contact") or "").strip()
+        if not organization:
+            raise ValueError("Укажите организацию")
+        if not contact:
+            raise ValueError("Укажите контактное лицо")
+        due_date = _order_date(payload.get("due_date"))
+        with transaction.atomic():
+            number = _next_order_number()
+            order = CustomerOrder.objects.create(number=number, organization=organization,
+                contact=contact, contact_info=contact_info,
+                due_date=due_date)
         return JsonResponse({"ok": True, "data": _order_data(order, True)})
     except (ValueError, KeyError, DatabaseError) as e:
         return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
 
 
-@require_http_methods(["GET", "PUT"])
+@require_http_methods(["GET", "PUT", "DELETE"])
 def api_order_detail(request, order_id):
     order = get_object_or_404(CustomerOrder, pk=order_id)
     if request.method == "GET":
         return JsonResponse({"ok": True, "data": _order_data(order, True)})
+    if request.method == "DELETE":
+        try:
+            order.delete()
+            return JsonResponse({"ok": True})
+        except DatabaseError as e:
+            return _json_error(_db_message(e))
     try:
         payload = _parse_json(request)
-        for key in ("number", "organization", "contact", "contact_info", "due_date"):
-            if key in payload:
-                setattr(order, key, _order_date(payload[key]) if key == "due_date" else payload[key])
+        if "organization" in payload:
+            organization = payload["organization"].strip()
+            if not organization:
+                raise ValueError("Укажите организацию")
+            order.organization = organization
+        if "contact" in payload:
+            contact = payload["contact"].strip()
+            if not contact:
+                raise ValueError("Укажите контактное лицо")
+            order.contact = contact
+        if "due_date" in payload:
+            order.due_date = _order_date(payload["due_date"])
+        if "contact_info" in payload:
+            setattr(order, "contact_info", _validate_order_contact(payload["contact_info"]))
         order.save()
         return JsonResponse({"ok": True, "data": _order_data(order, True)})
     except (ValueError, DatabaseError) as e:
@@ -256,8 +677,13 @@ def api_order_lines(request, order_id):
         quantity = _order_quantity(payload["quantity"])
         variant_id = payload.get("variant_id") or None
         template_exists = ConfigurationTemplate.objects.filter(product_id=product_id).exists()
-        if template_exists and not variant_id:
-            raise ValueError("Для типового изделия создайте вариант исполнения")
+        if template_exists:
+            if not variant_id:
+                raise ValueError("Для типового изделия выберите вариант исполнения или создайте новый")
+            if not ConfigurationVariant.objects.filter(id=variant_id, product_id=product_id).exists():
+                raise ValueError("Выбранный вариант исполнения не принадлежит этому изделию")
+        elif variant_id:
+            raise ValueError("Для изделия без конфигуратора нельзя указать вариант исполнения")
         line = CustomerOrderLine.objects.create(order=order, product=product, variant_id=variant_id, quantity=quantity)
         return JsonResponse({"ok": True, "data": _order_line_data(line)})
     except (ValueError, KeyError, CustomerOrder.DoesNotExist, Product.DoesNotExist, DatabaseError) as e:

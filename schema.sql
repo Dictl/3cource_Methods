@@ -2377,13 +2377,37 @@ CREATE INDEX configuration_variant_product_idx ON configuration_variant(product_
 
 CREATE TABLE customer_order (
     id SERIAL PRIMARY KEY,
-    number TEXT NOT NULL UNIQUE CHECK (btrim(number) <> ''),
-    organization TEXT NOT NULL DEFAULT '',
-    contact TEXT NOT NULL DEFAULT '',
-    contact_info TEXT NOT NULL DEFAULT '',
-    due_date DATE,
+    number TEXT NOT NULL UNIQUE CHECK (btrim(number) <> '' AND number ~ '^ЗК-[0-9]{4}-[0-9]{4,}$'),
+    organization TEXT NOT NULL CHECK (btrim(organization) <> ''),
+    contact TEXT NOT NULL CHECK (btrim(contact) <> ''),
+    contact_info TEXT NOT NULL CHECK (
+        contact_info ~ '^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$' OR
+        (contact_info ~ '^[0-9 ()+-]+$' AND
+         length(regexp_replace(contact_info, '[^0-9]', '', 'g')) BETWEEN 10 AND 15)
+    ),
+    due_date DATE NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE FUNCTION check_customer_order()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.due_date < CURRENT_DATE THEN
+        RAISE EXCEPTION 'Срок изготовления не может быть раньше сегодняшней даты';
+    END IF;
+    IF btrim(NEW.organization) = '' THEN
+        RAISE EXCEPTION 'Укажите организацию';
+    END IF;
+    IF btrim(NEW.contact) = '' THEN
+        RAISE EXCEPTION 'Укажите контактное лицо';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER customer_order_check
+BEFORE INSERT OR UPDATE ON customer_order
+FOR EACH ROW EXECUTE FUNCTION check_customer_order();
 
 CREATE TABLE customer_order_line (
     id SERIAL PRIMARY KEY,
@@ -2455,7 +2479,7 @@ BEGIN
     END IF;
 
     IF op IN ('and', 'or') THEN
-        FOR arg IN SELECT value FROM jsonb_array_elements(args) LOOP
+        FOR arg IN SELECT e.item FROM jsonb_array_elements(args) AS e(item) LOOP
             a := eval_configuration_node(arg, p_parameters, p_depth + 1);
             IF jsonb_typeof(a) <> 'boolean' THEN
                 RAISE EXCEPTION 'Для оператора % требуется логический аргумент', op;
@@ -2686,9 +2710,354 @@ BEFORE INSERT OR UPDATE OF product_id, variant_id ON customer_order_line
 FOR EACH ROW EXECUTE FUNCTION check_order_line_configuration();
 -- CONFIGURATION_V10_END
 
+-- ROUTE_V13_COST_BEGIN
+CREATE OR REPLACE FUNCTION calc_cost(p_id_prod INTEGER, p_q DOUBLE PRECISION, p_route_no INTEGER)
+RETURNS TABLE (
+    material_cost NUMERIC,
+    labor_cost NUMERIC,
+    total_cost NUMERIC,
+    unit_cost NUMERIC
+) AS $$
+    SELECT m.v, l.v, m.v + l.v, ROUND((m.v + l.v) / p_q::NUMERIC, 2)
+    FROM (
+             SELECT COALESCE(SUM(ROUND(i.qty * p.price, 2)), 0) AS v
+             FROM (
+                      SELECT t.product_id, t.unit_id, SUM(t.qty) AS qty
+                      FROM production_route_items(p_id_prod, p_q::NUMERIC, p_route_no) t
+                      WHERE NOT EXISTS (SELECT 1 FROM route_operation ro WHERE ro.route_id = t.route_id)
+                        AND NOT EXISTS (SELECT 1 FROM bom_effective(t.product_id))
+                      GROUP BY t.product_id, t.unit_id
+                  ) i
+             JOIN product p ON p.id = i.product_id
+         ) m,
+         (SELECT COALESCE(SUM(l.total_cost), 0) AS v FROM calc_labor(p_id_prod, p_q, p_route_no) l) l;
+$$ LANGUAGE sql STABLE;
+
+CREATE OR REPLACE FUNCTION calc_cost(p_id_prod INTEGER, p_q DOUBLE PRECISION DEFAULT 1)
+RETURNS TABLE (material_cost NUMERIC, labor_cost NUMERIC, total_cost NUMERIC, unit_cost NUMERIC) AS $$
+    SELECT * FROM calc_cost(p_id_prod, p_q, NULL);
+$$ LANGUAGE sql STABLE;
+-- ROUTE_V13_COST_END
+
+-- CONFIGURATION_V14_FUNCTIONS_BEGIN
+CREATE TABLE IF NOT EXISTS configuration_function (
+    id SERIAL PRIMARY KEY,
+    name TEXT NOT NULL CHECK (btrim(name) <> ''),
+    arguments JSONB NOT NULL CHECK (jsonb_typeof(arguments) = 'array'),
+    return_type TEXT NOT NULL CHECK (return_type IN ('boolean', 'number', 'text')),
+    expression JSONB NOT NULL CHECK (jsonb_typeof(expression) = 'object')
+);
+CREATE UNIQUE INDEX IF NOT EXISTS configuration_function_name_ci_idx ON configuration_function(lower(name));
+
+CREATE OR REPLACE FUNCTION eval_configuration_expression(
+    p_expression JSONB, p_parameters JSONB, p_product_id INTEGER,
+    p_formal_arguments JSONB, p_depth INTEGER
+)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    op TEXT;
+    args JSONB;
+    arg JSONB;
+    value JSONB;
+    evaluated_args JSONB := '[]'::JSONB;
+    actual_arguments JSONB := '{}'::JSONB;
+    function_row RECORD;
+    formal JSONB;
+    actual JSONB;
+    position INTEGER;
+BEGIN
+    IF p_depth > 32 THEN RAISE EXCEPTION 'Слишком большая вложенность выражения или функций'; END IF;
+    IF jsonb_typeof(p_expression) IS DISTINCT FROM 'object' THEN
+        RAISE EXCEPTION 'Узел выражения должен быть объектом JSON';
+    END IF;
+    IF p_expression ? 'arg' AND p_expression - 'arg' = '{}'::JSONB THEN
+        IF jsonb_typeof(p_expression->'arg') IS DISTINCT FROM 'string'
+           OR NOT (p_formal_arguments ? (p_expression->>'arg')) THEN
+            RAISE EXCEPTION 'Неизвестный формальный аргумент: %', p_expression->>'arg';
+        END IF;
+        RETURN p_formal_arguments->(p_expression->>'arg');
+    END IF;
+    IF p_expression ? 'call' AND p_expression - 'call' - 'args' = '{}'::JSONB THEN
+        IF jsonb_typeof(p_expression->'call') IS DISTINCT FROM 'number'
+           OR jsonb_typeof(p_expression->'args') IS DISTINCT FROM 'array' THEN
+            RAISE EXCEPTION 'Некорректный вызов функции';
+        END IF;
+        SELECT * INTO function_row FROM configuration_function
+        WHERE id = (p_expression->>'call')::INTEGER;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Функция не найдена в библиотеке'; END IF;
+        IF jsonb_array_length(p_expression->'args') <> jsonb_array_length(function_row.arguments) THEN
+            RAISE EXCEPTION 'Неверное количество аргументов функции «%»', function_row.name;
+        END IF;
+        FOR formal, position IN
+            SELECT e.argument, e.ordinal::INTEGER
+            FROM jsonb_array_elements(function_row.arguments) WITH ORDINALITY AS e(argument, ordinal)
+        LOOP
+            actual := p_expression->'args'->(position - 1);
+            value := eval_configuration_expression(actual, p_parameters, p_product_id, p_formal_arguments, p_depth + 1);
+            CASE formal->>'type'
+                WHEN 'number' THEN
+                    IF jsonb_typeof(value) <> 'number' THEN RAISE EXCEPTION 'Аргумент «%» должен быть числом', formal->>'label'; END IF;
+                WHEN 'integer' THEN
+                    IF jsonb_typeof(value) <> 'number' OR value::NUMERIC <> trunc(value::NUMERIC) THEN
+                        RAISE EXCEPTION 'Аргумент «%» должен быть целым числом', formal->>'label';
+                    END IF;
+                WHEN 'text' THEN
+                    IF jsonb_typeof(value) <> 'string' THEN RAISE EXCEPTION 'Аргумент «%» должен быть текстом', formal->>'label'; END IF;
+                WHEN 'boolean' THEN
+                    IF jsonb_typeof(value) <> 'boolean' THEN RAISE EXCEPTION 'Аргумент «%» должен быть логическим', formal->>'label'; END IF;
+                ELSE RAISE EXCEPTION 'Неизвестный тип формального аргумента';
+            END CASE;
+            actual_arguments := actual_arguments || jsonb_build_object(formal->>'key', value);
+        END LOOP;
+        RETURN eval_configuration_expression(
+            function_row.expression, p_parameters, p_product_id, actual_arguments, p_depth + 1
+        );
+    END IF;
+    IF p_expression ? 'param' OR p_expression ? 'const' THEN
+        RETURN eval_configuration_node(p_expression, p_parameters, p_depth);
+    END IF;
+    op := p_expression->>'op';
+    args := p_expression->'args';
+    IF jsonb_typeof(p_expression->'op') IS DISTINCT FROM 'string'
+       OR jsonb_typeof(args) IS DISTINCT FROM 'array'
+       OR p_expression - 'op' - 'args' <> '{}'::JSONB THEN
+        RAISE EXCEPTION 'Некорректный узел операции';
+    END IF;
+    IF op IN ('and', 'or') THEN
+        IF jsonb_array_length(args) < 2 THEN RAISE EXCEPTION 'Операции И/ИЛИ требуют минимум два аргумента'; END IF;
+        FOR arg IN SELECT e.item FROM jsonb_array_elements(args) AS e(item) LOOP
+            value := eval_configuration_expression(arg, p_parameters, p_product_id, p_formal_arguments, p_depth + 1);
+            IF jsonb_typeof(value) <> 'boolean' THEN RAISE EXCEPTION 'Для И/ИЛИ нужны логические аргументы'; END IF;
+            IF (op = 'and' AND value = 'false'::JSONB) OR (op = 'or' AND value = 'true'::JSONB) THEN RETURN value; END IF;
+        END LOOP;
+        RETURN to_jsonb(op = 'and');
+    END IF;
+    IF op = 'if' THEN
+        IF jsonb_array_length(args) <> 3 THEN RAISE EXCEPTION 'Операция если требует три аргумента'; END IF;
+        value := eval_configuration_expression(args->0, p_parameters, p_product_id, p_formal_arguments, p_depth + 1);
+        IF jsonb_typeof(value) <> 'boolean' THEN RAISE EXCEPTION 'Условие если должно быть логическим'; END IF;
+        RETURN eval_configuration_expression(
+            args->(CASE WHEN value = 'true'::JSONB THEN 1 ELSE 2 END),
+            p_parameters, p_product_id, p_formal_arguments, p_depth + 1
+        );
+    END IF;
+    FOR arg IN SELECT e.item FROM jsonb_array_elements(args) AS e(item) LOOP
+        value := eval_configuration_expression(arg, p_parameters, p_product_id, p_formal_arguments, p_depth + 1);
+        evaluated_args := evaluated_args || jsonb_build_array(jsonb_build_object('const', value));
+    END LOOP;
+    RETURN eval_configuration_node(jsonb_build_object('op', op, 'args', evaluated_args), p_parameters, p_depth);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION check_constraints(p_product_id INTEGER, p_parameters JSONB)
+RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    specs JSONB;
+    spec JSONB;
+    param_key TEXT;
+    kind TEXT;
+    val JSONB;
+    rule RECORD;
+    result JSONB;
+BEGIN
+    SELECT parameters INTO specs FROM configuration_template WHERE product_id = p_product_id;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Для изделия % не настроен конфигуратор', p_product_id; END IF;
+    IF jsonb_typeof(p_parameters) IS DISTINCT FROM 'object' THEN
+        RAISE EXCEPTION 'Значения параметров должны быть объектом JSON';
+    END IF;
+    IF EXISTS (SELECT FROM jsonb_object_keys(p_parameters) AS k(key)
+               WHERE NOT EXISTS (SELECT FROM jsonb_array_elements(specs) AS s(value) WHERE value->>'key' = k.key)) THEN
+        RAISE EXCEPTION 'Набор содержит параметры, которых нет в шаблоне';
+    END IF;
+    FOR spec IN SELECT value FROM jsonb_array_elements(specs) LOOP
+        param_key := spec->>'key';
+        kind := spec->>'type';
+        val := p_parameters->param_key;
+        IF val IS NULL OR val = 'null'::JSONB THEN RAISE EXCEPTION 'Укажите параметр «%»', param_key; END IF;
+        IF (kind IN ('number', 'integer') AND jsonb_typeof(val) <> 'number') OR
+           (kind IN ('text', 'enum') AND jsonb_typeof(val) <> 'string') OR
+           (kind = 'boolean' AND jsonb_typeof(val) <> 'boolean') THEN
+            RAISE EXCEPTION 'Неверный тип значения параметра «%»: ожидается %', param_key, kind;
+        END IF;
+        IF kind IN ('number', 'integer') THEN
+            IF kind = 'integer' AND val::NUMERIC <> trunc(val::NUMERIC) THEN
+                RAISE EXCEPTION 'Параметр «%» должен быть целым числом', param_key;
+            END IF;
+            IF val::NUMERIC < (spec->'min')::NUMERIC OR val::NUMERIC > (spec->'max')::NUMERIC THEN
+                RAISE EXCEPTION 'Значение параметра «%» находится за пределами допустимого диапазона', param_key;
+            END IF;
+        ELSIF kind = 'enum' AND NOT (spec->'choices' @> jsonb_build_array(val)) THEN
+            RAISE EXCEPTION 'Недопустимое значение перечисления «%»', param_key;
+        END IF;
+    END LOOP;
+    FOR rule IN SELECT name, expression FROM configuration_rule WHERE product_id = p_product_id ORDER BY id LOOP
+        BEGIN
+            result := eval_configuration_expression(rule.expression, p_parameters, p_product_id, '{}'::JSONB, 1);
+        EXCEPTION WHEN raise_exception OR data_exception THEN
+            RAISE EXCEPTION 'Ошибка в ограничении «%»: %', rule.name, SQLERRM;
+        END;
+        IF jsonb_typeof(result) IS DISTINCT FROM 'boolean' THEN
+            RAISE EXCEPTION 'Ограничение «%» должно возвращать логическое значение', rule.name;
+        END IF;
+        IF result = 'false'::JSONB THEN RAISE EXCEPTION 'Нарушено ограничение «%»', rule.name; END IF;
+    END LOOP;
+    RETURN TRUE;
+END;
+$$;
+-- CONFIGURATION_V14_FUNCTIONS_END
+
+-- CONFIGURATION_V15_GLOBAL_FUNCTIONS_BEGIN
+DO $$
+DECLARE
+    duplicate_function RECORD;
+    candidate_name TEXT;
+    suffix INTEGER;
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'configuration_function'
+          AND column_name = 'product_id'
+    ) THEN
+        FOR duplicate_function IN
+            SELECT current_function.id, current_function.name, current_function.product_id
+            FROM configuration_function AS current_function
+            WHERE EXISTS (
+                SELECT 1 FROM configuration_function AS earlier_function
+                WHERE lower(earlier_function.name) = lower(current_function.name)
+                  AND earlier_function.id < current_function.id
+            )
+            ORDER BY current_function.id
+        LOOP
+            candidate_name := duplicate_function.name || ' [изделие ' || duplicate_function.product_id || ']';
+            suffix := 2;
+            WHILE EXISTS (
+                SELECT 1 FROM configuration_function
+                WHERE lower(name) = lower(candidate_name) AND id <> duplicate_function.id
+            ) LOOP
+                candidate_name := duplicate_function.name || ' [изделие ' ||
+                    duplicate_function.product_id || ', ' || suffix || ']';
+                suffix := suffix + 1;
+            END LOOP;
+            UPDATE configuration_function SET name = candidate_name WHERE id = duplicate_function.id;
+        END LOOP;
+
+        ALTER TABLE configuration_function
+            DROP CONSTRAINT IF EXISTS configuration_function_product_id_name_key;
+        ALTER TABLE configuration_function
+            DROP CONSTRAINT IF EXISTS configuration_function_product_id_fkey;
+        DROP INDEX IF EXISTS configuration_function_product_idx;
+        ALTER TABLE configuration_function DROP COLUMN product_id;
+    END IF;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS configuration_function_name_ci_idx
+        ON configuration_function(lower(name));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION eval_configuration_expression(
+    p_expression JSONB, p_parameters JSONB, p_product_id INTEGER,
+    p_formal_arguments JSONB, p_depth INTEGER
+)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    op TEXT;
+    args JSONB;
+    arg JSONB;
+    value JSONB;
+    evaluated_args JSONB := '[]'::JSONB;
+    actual_arguments JSONB := '{}'::JSONB;
+    function_row RECORD;
+    formal JSONB;
+    actual JSONB;
+    position INTEGER;
+BEGIN
+    IF p_depth > 32 THEN RAISE EXCEPTION 'Слишком большая вложенность выражения или функций'; END IF;
+    IF jsonb_typeof(p_expression) IS DISTINCT FROM 'object' THEN
+        RAISE EXCEPTION 'Узел выражения должен быть объектом JSON';
+    END IF;
+    IF p_expression ? 'arg' AND p_expression - 'arg' = '{}'::JSONB THEN
+        IF jsonb_typeof(p_expression->'arg') IS DISTINCT FROM 'string'
+           OR NOT (p_formal_arguments ? (p_expression->>'arg')) THEN
+            RAISE EXCEPTION 'Неизвестный формальный аргумент: %', p_expression->>'arg';
+        END IF;
+        RETURN p_formal_arguments->(p_expression->>'arg');
+    END IF;
+    IF p_expression ? 'call' AND p_expression - 'call' - 'args' = '{}'::JSONB THEN
+        IF jsonb_typeof(p_expression->'call') IS DISTINCT FROM 'number'
+           OR jsonb_typeof(p_expression->'args') IS DISTINCT FROM 'array' THEN
+            RAISE EXCEPTION 'Некорректный вызов функции';
+        END IF;
+        SELECT * INTO function_row FROM configuration_function
+        WHERE id = (p_expression->>'call')::INTEGER;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Функция не найдена в библиотеке'; END IF;
+        IF jsonb_array_length(p_expression->'args') <> jsonb_array_length(function_row.arguments) THEN
+            RAISE EXCEPTION 'Неверное количество аргументов функции «%»', function_row.name;
+        END IF;
+        FOR formal, position IN
+            SELECT e.argument, e.ordinal::INTEGER
+            FROM jsonb_array_elements(function_row.arguments) WITH ORDINALITY AS e(argument, ordinal)
+        LOOP
+            actual := p_expression->'args'->(position - 1);
+            value := eval_configuration_expression(actual, p_parameters, p_product_id, p_formal_arguments, p_depth + 1);
+            CASE formal->>'type'
+                WHEN 'number' THEN
+                    IF jsonb_typeof(value) <> 'number' THEN RAISE EXCEPTION 'Аргумент «%» должен быть числом', formal->>'label'; END IF;
+                WHEN 'integer' THEN
+                    IF jsonb_typeof(value) <> 'number' OR value::NUMERIC <> trunc(value::NUMERIC) THEN
+                        RAISE EXCEPTION 'Аргумент «%» должен быть целым числом', formal->>'label';
+                    END IF;
+                WHEN 'text' THEN
+                    IF jsonb_typeof(value) <> 'string' THEN RAISE EXCEPTION 'Аргумент «%» должен быть текстом', formal->>'label'; END IF;
+                WHEN 'boolean' THEN
+                    IF jsonb_typeof(value) <> 'boolean' THEN RAISE EXCEPTION 'Аргумент «%» должен быть логическим', formal->>'label'; END IF;
+                ELSE RAISE EXCEPTION 'Неизвестный тип формального аргумента';
+            END CASE;
+            actual_arguments := actual_arguments || jsonb_build_object(formal->>'key', value);
+        END LOOP;
+        RETURN eval_configuration_expression(
+            function_row.expression, p_parameters, p_product_id, actual_arguments, p_depth + 1
+        );
+    END IF;
+    IF p_expression ? 'param' OR p_expression ? 'const' THEN
+        RETURN eval_configuration_node(p_expression, p_parameters, p_depth);
+    END IF;
+    op := p_expression->>'op';
+    args := p_expression->'args';
+    IF jsonb_typeof(p_expression->'op') IS DISTINCT FROM 'string'
+       OR jsonb_typeof(args) IS DISTINCT FROM 'array'
+       OR p_expression - 'op' - 'args' <> '{}'::JSONB THEN
+        RAISE EXCEPTION 'Некорректный узел операции';
+    END IF;
+    IF op IN ('and', 'or') THEN
+        IF jsonb_array_length(args) < 2 THEN RAISE EXCEPTION 'Операции И/ИЛИ требуют минимум два аргумента'; END IF;
+        FOR arg IN SELECT e.item FROM jsonb_array_elements(args) AS e(item) LOOP
+            value := eval_configuration_expression(arg, p_parameters, p_product_id, p_formal_arguments, p_depth + 1);
+            IF jsonb_typeof(value) <> 'boolean' THEN RAISE EXCEPTION 'Для И/ИЛИ нужны логические аргументы'; END IF;
+            IF (op = 'and' AND value = 'false'::JSONB) OR (op = 'or' AND value = 'true'::JSONB) THEN RETURN value; END IF;
+        END LOOP;
+        RETURN to_jsonb(op = 'and');
+    END IF;
+    IF op = 'if' THEN
+        IF jsonb_array_length(args) <> 3 THEN RAISE EXCEPTION 'Операция если требует три аргумента'; END IF;
+        value := eval_configuration_expression(args->0, p_parameters, p_product_id, p_formal_arguments, p_depth + 1);
+        IF jsonb_typeof(value) <> 'boolean' THEN RAISE EXCEPTION 'Условие если должно быть логическим'; END IF;
+        RETURN eval_configuration_expression(
+            args->(CASE WHEN value = 'true'::JSONB THEN 1 ELSE 2 END),
+            p_parameters, p_product_id, p_formal_arguments, p_depth + 1
+        );
+    END IF;
+    FOR arg IN SELECT e.item FROM jsonb_array_elements(args) AS e(item) LOOP
+        value := eval_configuration_expression(arg, p_parameters, p_product_id, p_formal_arguments, p_depth + 1);
+        evaluated_args := evaluated_args || jsonb_build_array(jsonb_build_object('const', value));
+    END LOOP;
+    RETURN eval_configuration_node(jsonb_build_object('op', op, 'args', evaluated_args), p_parameters, p_depth);
+END;
+$$;
+-- CONFIGURATION_V15_GLOBAL_FUNCTIONS_END
+
 -- Отметка для bootstrap: все объекты и начальные данные уже загружены.
 CREATE TABLE schema_version (
     version INTEGER NOT NULL
 );
 
-INSERT INTO schema_version (version) VALUES (10);
+INSERT INTO schema_version (version) VALUES (15);

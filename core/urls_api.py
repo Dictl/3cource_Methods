@@ -111,9 +111,14 @@ urlpatterns += [
     path('configuration/<int:product_id>/', api_views.api_configuration, name='api_configuration'),
     path('configuration/template/', api_views.api_save_configuration_template, name='api_save_configuration_template'),
     path('configuration/rules/', api_views.api_configuration_rules, name='api_configuration_rules'),
+    path('configuration/rules/<int:rule_id>/', api_views.api_configuration_rule_detail, name='api_configuration_rule_detail'),
+    path('configuration/functions/', api_views.api_configuration_functions, name='api_configuration_functions'),
+    path('configuration/functions/<int:function_id>/', api_views.api_configuration_function_detail, name='api_configuration_function_detail'),
     path('configuration/check/', api_views.api_check_configuration, name='api_check_configuration'),
     path('configuration/variants/', api_views.api_create_configuration_variant, name='api_create_configuration_variant'),
+    path('configuration/variants/<int:variant_id>/delete/', api_views.api_delete_configuration_variant, name='api_delete_configuration_variant'),
     path('orders/', api_views.api_orders, name='api_orders'),
+    path('orders/next-number/', api_views.api_next_order_number, name='api_next_order_number'),
     path('orders/create/', api_views.api_create_order, name='api_create_order'),
     path('orders/<int:order_id>/', api_views.api_order_detail, name='api_order_detail'),
     path('orders/<int:order_id>/lines/', api_views.api_order_lines, name='api_order_lines'),
@@ -144,6 +149,6 @@ urlpatterns += [
     path('technology/<int:product_id>/materials/', api_views.api_technology_materials, name='api_technology_materials'),
     path('technology/<int:product_id>/labor/', api_views.api_technology_labor, name='api_technology_labor'),
     path('technology/<int:product_id>/cost/', api_views.api_technology_cost, name='api_technology_cost'),
+    path('configuration/templates/', api_views.api_configuration_templates, name='api_configuration_templates'),
+    path('configuration/<int:product_id>/delete/', api_views.api_delete_configuration_template, name='api_delete_configuration_template'),
 ]
-
-

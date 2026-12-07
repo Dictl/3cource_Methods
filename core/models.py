@@ -292,6 +292,17 @@ class ConfigurationRule(models.Model):
         db_table = 'configuration_rule'
 
 
+class ConfigurationFunction(models.Model):
+    name = models.TextField()
+    arguments = models.JSONField()
+    return_type = models.CharField(max_length=16)
+    expression = models.JSONField()
+
+    class Meta:
+        managed = False
+        db_table = 'configuration_function'
+
+
 class ConfigurationVariant(models.Model):
     product = models.ForeignKey('Product', models.DO_NOTHING, db_column='product_id')
     parameters = models.JSONField()

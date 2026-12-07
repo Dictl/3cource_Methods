@@ -8,6 +8,8 @@ DECLARE
     v_after NUMERIC;
     v_spec NUMERIC;
     v_route NUMERIC;
+    v_expected_material NUMERIC;
+    v_material_cost NUMERIC;
     v_labor NUMERIC;
     v_material_price NUMERIC;
     v_next_operation INTEGER;
@@ -25,12 +27,22 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM mr_q(v_operation, 1000) WHERE component_id = v_material AND total_quantity = 320) THEN
         RAISE EXCEPTION 'Неверная норма материала операции';
     END IF;
-    SELECT total_cost INTO v_before FROM calc_cost(v_product, 1000);
+    SELECT total_cost, material_cost INTO v_before, v_material_cost FROM calc_cost(v_product, 1000);
     SELECT SUM(total_cost) INTO v_spec FROM calc_bom(v_product, 1000);
     SELECT SUM(total_cost) INTO v_route FROM sum_mr(v_product, 1000);
     SELECT SUM(total_cost) INTO v_labor FROM calc_labor(v_product, 1000);
-    IF v_spec IS NULL OR v_before IS DISTINCT FROM v_spec + v_route + v_labor THEN
-        RAISE EXCEPTION 'Себестоимость должна включать спецификацию, материалы маршрута и труд';
+    SELECT COALESCE(SUM(ROUND(i.qty * p.price, 2)), 0) INTO v_expected_material
+    FROM (
+        SELECT t.product_id, t.unit_id, SUM(t.qty) AS qty
+        FROM production_route_items(v_product, 1000, NULL) t
+        WHERE NOT EXISTS (SELECT 1 FROM route_operation ro WHERE ro.route_id = t.route_id)
+          AND NOT EXISTS (SELECT 1 FROM bom_effective(t.product_id))
+        GROUP BY t.product_id, t.unit_id
+    ) i JOIN product p ON p.id = i.product_id;
+    IF v_spec IS NULL OR v_route IS NULL
+       OR v_material_cost IS DISTINCT FROM v_expected_material
+       OR v_before IS DISTINCT FROM v_expected_material + v_labor THEN
+        RAISE EXCEPTION 'Себестоимость должна учитывать разрешённый состав материалов без повторного сложения источников';
     END IF;
     IF NOT EXISTS (SELECT 1 FROM route_operations_report(v_product, 1000)
                    WHERE operation_name = 'Шприцевание и клипсование'

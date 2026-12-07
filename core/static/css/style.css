@@ -313,6 +313,15 @@ th.num { text-align: right; }
     white-space: nowrap;
 }
 
+.refs-table td.function-text {
+    text-align: left;
+}
+
+.refs-table td.function-expression {
+    min-width: 220px;
+    overflow-wrap: anywhere;
+}
+
 .refs-table button {
     margin: 0 3px;
 }
@@ -638,4 +647,250 @@ option.error-option { color: #b00; }
     .tabs button { margin: 0 4px 4px 0; }
     .tree .node-buttons { visibility: visible; }
     dl.props { grid-template-columns: 1fr; }
+}
+
+.configurator-tab button.primary {
+    background: #426db3;
+    border-color: #426db3;
+    color: #fff;
+}
+
+.configurator-tab button.primary:hover {
+    background: #345b9b;
+    border-color: #345b9b;
+}
+
+.configurator-tab button.danger {
+    background: #c94b55;
+    border-color: #c94b55;
+    color: #fff;
+}
+
+.configurator-tab button.danger:hover {
+    background: #aa3d48;
+    border-color: #aa3d48;
+}
+
+.configurator-tab button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.config-rule-form {
+    display: grid;
+    gap: 8px;
+    max-width: 900px;
+    margin: 10px 0 15px;
+}
+
+.config-rule-form > label {
+    font-weight: 600;
+}
+
+.config-rule-condition {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 10px;
+    background: #f7fafd;
+    border: 1px solid #d6e0eb;
+    border-radius: 8px;
+}
+
+.config-rule-group {
+    min-width: 0;
+    margin: 8px 0;
+    padding: 10px 12px;
+    border: 1px solid #cbd9e8;
+    border-radius: 8px;
+    background: #f8fbfe;
+}
+
+.config-rule-group legend {
+    padding: 0 5px;
+    font-weight: 600;
+    color: #2b4f75;
+}
+
+.config-rule-group .config-rule-group {
+    margin-left: 14px;
+    background: #fff;
+}
+
+.config-rule-join {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    margin-bottom: 4px;
+    font-weight: 600;
+}
+
+.config-rule-group-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+}
+
+.config-rule-condition select,
+.config-rule-condition input,
+.config-rule-condition textarea {
+    min-width: 150px;
+}
+
+.config-rule-condition textarea {
+    min-height: 34px;
+    padding: 6px;
+    border: 1px solid #b4c2d1;
+    border-radius: 6px;
+    font: inherit;
+}
+
+input[readonly] {
+    background: #eef3f7;
+    color: #53657d;
+    cursor: default;
+}
+
+#configRules li {
+    margin: 8px 0;
+}
+
+#configRules li button {
+    margin-left: 6px;
+}
+
+.config-rule-modes {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    padding: 8px 0;
+}
+
+.config-rule-modes label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+}
+
+.config-complex-editor,
+#configComplexEditor:not([hidden]) {
+    display: grid;
+    gap: 8px;
+    max-width: 1000px;
+    padding: 12px;
+    border: 1px solid #cbd9e8;
+    border-radius: 8px;
+    background: #f8fbfe;
+}
+
+.config-complex-node {
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+}
+
+.config-complex-controls,
+.config-complex-child,
+.config-function-argument {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
+}
+
+.config-complex-controls select,
+.config-complex-controls input,
+.config-complex-controls textarea,
+.config-function-argument input,
+.config-function-argument select {
+    min-width: 120px;
+}
+
+.config-complex-children {
+    display: grid;
+    gap: 8px;
+    margin-left: 18px;
+    padding-left: 12px;
+    border-left: 2px solid #cbd9e8;
+}
+
+.config-complex-child {
+    align-items: flex-start;
+}
+
+.config-function-form,
+.config-function-argument {
+    margin: 8px 0;
+}
+
+.config-function-form {
+    max-width: 1000px;
+    gap: 8px;
+    padding: 14px;
+    border: 1px solid #cbd9e8;
+    border-radius: 8px;
+    background: #f8fbfe;
+}
+
+.config-function-form:not([hidden]) {
+    display: grid;
+}
+
+.config-function-argument {
+    margin: 7px 0;
+}
+
+.order-document {
+    margin-top: 18px;
+    padding: 14px 16px 16px;
+    background: #fff;
+    border: 1px solid #d6e0eb;
+    border-radius: 10px;
+    box-shadow: 0 1px 3px rgba(25, 50, 80, 0.08);
+}
+
+.order-document-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid #d5e1ed;
+}
+
+.order-document-header h4 { margin: 0; }
+
+.order-document-actions { display: flex; gap: 6px; }
+
+.order-document h5 {
+    margin: 14px 0 8px;
+    font-size: 16px;
+}
+
+.order-lines-table { margin-bottom: 0; }
+
+.order-lines-table th,
+.order-lines-table td { padding: 7px 10px; }
+
+.order-variant-params {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px 14px;
+    margin-top: 4px;
+}
+
+.order-param { color: #53657d; }
+
+.order-line-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.order-line-actions input {
+    width: 90px;
+    box-sizing: border-box;
 }

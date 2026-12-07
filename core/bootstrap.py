@@ -11,8 +11,8 @@ from django.db.migrations.recorder import MigrationRecorder
 
 SCHEMA_FILE = settings.BASE_DIR / 'schema.sql'
 # Схема v5 уже содержала функции v6, а патч v6 не менял отметку версии.
-CURRENT_SCHEMA_VERSION = 10
-COMPATIBLE_SCHEMA_VERSIONS = {5, 6, 7, 8, 9, CURRENT_SCHEMA_VERSION}
+CURRENT_SCHEMA_VERSION = 15
+COMPATIBLE_SCHEMA_VERSIONS = {5, 6, 7, 8, 9, 10, 11, 12, 13, 14, CURRENT_SCHEMA_VERSION}
 
 
 def _log(msg):
@@ -64,8 +64,17 @@ def ensure_schema():
                 if version < 9:
                     route_upgrade = schema.split('-- ROUTE_V9_FUNCTIONS_BEGIN', 1)[1].split('-- ROUTE_V9_FUNCTIONS_END', 1)[0]
                     cur.execute(route_upgrade)
-                configuration_upgrade = schema.split('-- CONFIGURATION_V10_BEGIN', 1)[1].split('-- CONFIGURATION_V10_END', 1)[0]
-                cur.execute(configuration_upgrade)
+                if version < 10:
+                    configuration_upgrade = schema.split('-- CONFIGURATION_V10_BEGIN', 1)[1].split('-- CONFIGURATION_V10_END', 1)[0]
+                    cur.execute(configuration_upgrade)
+                if version < 13:
+                    route_cost_upgrade = schema.split('-- ROUTE_V13_COST_BEGIN', 1)[1].split('-- ROUTE_V13_COST_END', 1)[0]
+                    cur.execute(route_cost_upgrade)
+                if version < 14:
+                    function_upgrade = schema.split('-- CONFIGURATION_V14_FUNCTIONS_BEGIN', 1)[1].split('-- CONFIGURATION_V14_FUNCTIONS_END', 1)[0]
+                    cur.execute(function_upgrade)
+                global_functions_upgrade = schema.split('-- CONFIGURATION_V15_GLOBAL_FUNCTIONS_BEGIN', 1)[1].split('-- CONFIGURATION_V15_GLOBAL_FUNCTIONS_END', 1)[0]
+                cur.execute(global_functions_upgrade)
                 cur.execute('UPDATE schema_version SET version = %s', [CURRENT_SCHEMA_VERSION])
             return
 

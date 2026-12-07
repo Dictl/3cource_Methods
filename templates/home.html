@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Классификатор изделий</title>
-    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=202611180100">
+    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=202612070613">
     <link rel="stylesheet" href="{% static 'css/order-print.css' %}">
 </head>
 <body>
@@ -169,7 +169,6 @@
 
             <h3>3. Нормы расхода и потребность в ресурсах</h3>
             <h4>Маршрутная карта по операциям</h4>
-            <p class="hint">Стоимость операции включает труд и непосредственно указанные в ней материалы на партию, без стоимости оснастки. Итоговая калькуляция использует своды, а не сумму строк этой таблицы.</p>
             <div id="routeOperationReport"></div>
             <h4>Материалы спецификации</h4>
             <div id="routeBomMaterials"></div>
@@ -179,45 +178,61 @@
             <div id="routeLabor"></div>
 
             <h3>4. Калькуляция себестоимости</h3>
-            <p class="hint">Материалы спецификации и маршрута суммируются. Один и тот же фактический расход не следует вводить в обе группы: он будет учтён дважды.</p>
+            <p class="hint">Стоимость материалов рассчитывается по разрешённому производственному составу: входы маршрута заменяют совпадающие позиции спецификации, а остальные компоненты сохраняются.</p>
             <div id="routeCost"></div>
         </div>
     </section>
 
     <!-- ======================= КОНФИГУРАТОР И ЗАКАЗЫ ======================= -->
-    <section id="tab-configurator" class="tab" hidden>
+    <section id="tab-configurator" class="tab configurator-tab" hidden>
         <h2>Конфигуратор изделий и заказы</h2>
+        <h3>Типовые изделия</h3>
+        <div id="configTemplates"></div>
+        <h3>Шаблон параметров изделия</h3>
         <div class="form-row">
             <label for="configProductSelect">Изделие:</label>
             <select id="configProductSelect"><option value="">— Выберите изделие —</option></select>
-            <button id="configSaveTemplate" type="button">Сохранить шаблон параметров</button>
+            <button id="configSaveTemplate" class="primary" type="button">Сохранить шаблон параметров</button>
             <button id="configAddParameter" type="button">Добавить параметр</button>
         </div>
         <div id="configParameters"></div>
         <h3>Правила конфигурации</h3>
-        <p class="hint">Выражение правила — JSON по формату: {"op":"gte","args":[{"param":"width"},{"const":1}]}. Поддерживаются логические и арифметические операции.</p>
-        <form id="configRuleForm" class="form-row">
-            <input id="configRuleName" placeholder="Название ограничения" required>
-            <input id="configRuleExpression" placeholder='{"op":"gte","args":[{"param":"width"},{"const":1}]}' required>
-            <button type="submit">Добавить правило</button>
+        <form id="configRuleForm" class="config-rule-form">
+            <label for="configRuleName">Название правила</label>
+            <input id="configRuleName" placeholder="Например, допустимая ширина" required>
+            <div class="config-rule-modes">
+                <label><input type="radio" name="configRuleMode" value="simple" checked> Простое условие</label>
+                <label><input type="radio" name="configRuleMode" value="complex"> Сложное выражение</label>
+            </div>
+            <div id="configRuleConditions"></div>
+            <div id="configComplexEditor" hidden></div>
+            <div class="form-row">
+                <button id="configRuleSubmit" class="primary" type="submit">Добавить правило</button>
+                <button id="configRuleCancelEdit" type="button" hidden>Отменить изменение</button>
+            </div>
         </form>
         <div id="configRules"></div>
         <h3>Проверка и варианты исполнения</h3>
-        <div id="configCheck" class="form-row"><button id="configValidate" type="button">Проверить конфигурацию</button><button id="configCreateVariant" type="button">Создать вариант</button></div>
+        <div id="configCheck" class="form-row"><button id="configValidate" type="button">Проверить конфигурацию</button><button id="configCreateVariant" class="primary" type="button">Создать вариант</button></div>
+        <div id="configVariants"></div>
         <h3>Заказ</h3>
         <form id="orderForm" class="form-row">
-            <input id="orderNumber" placeholder="Номер заказа" required>
-            <input id="orderOrganization" placeholder="Организация">
-            <input id="orderContact" placeholder="Контактное лицо">
-            <input id="orderContactInfo" placeholder="Телефон или e-mail">
-            <input id="orderDueDate" type="date">
-            <button type="submit">Создать заказ</button>
+            <input id="orderNumber" placeholder="Номер создаётся автоматически" readonly title="Номер заказа создаётся автоматически">
+            <input id="orderOrganization" placeholder="Организация" required>
+            <input id="orderContact" placeholder="Контактное лицо" required>
+            <input id="orderContactInfo" placeholder="Телефон или e-mail" required title="Введите e-mail или телефон из 10–15 цифр">
+            <input id="orderDueDate" type="date" required>
+            <button class="primary" type="submit">Создать заказ</button>
         </form>
         <div class="form-row">
             <label for="orderSelect">Текущий заказ:</label><select id="orderSelect"><option value="">— Выберите заказ —</option></select>
             <label for="orderProductSelect">Добавить изделие:</label><select id="orderProductSelect"><option value="">— Выберите изделие —</option></select>
+            <span id="orderVariantWrap" hidden>
+                <label for="orderVariantSelect">Вариант исполнения:</label>
+                <select id="orderVariantSelect"><option value="">— По параметрам конфигуратора —</option></select>
+            </span>
             <label for="orderQuantity">Количество:</label><input id="orderQuantity" type="number" min="1" step="1" value="1">
-            <button id="orderAddLine" type="button">Проверить и добавить конфигурацию</button>
+            <button id="orderAddLine" class="primary" type="button">Проверить и добавить конфигурацию</button>
         </div>
         <div id="orderLines"></div>
         <div id="ordersList"></div>
@@ -299,6 +314,35 @@
             <button type="submit">Добавить инструмент</button>
         </form>
         <div id="toolingTable"><p class="muted">Загрузка...</p></div>
+
+        <h2>Функции ограничений</h2>
+        <p class="hint">Общая библиотека функций для ограничений типовых изделий. Функции принимают формальные аргументы и могут вызываться из правил разных изделий. Используемую функцию нельзя удалить или изменить её аргументы и тип результата.</p>
+        <div class="form-row">
+            <button id="configAddFunction" type="button">Добавить функцию</button>
+        </div>
+        <div id="configFunctions"><p class="muted">Загрузка...</p></div>
+        <form id="configFunctionForm" class="config-function-form" hidden>
+            <h3 id="configFunctionTitle">Новая функция</h3>
+            <label for="configFunctionName">Название</label>
+            <input id="configFunctionName" required>
+            <label for="configFunctionReturnType">Тип результата</label>
+            <select id="configFunctionReturnType">
+                <option value="boolean">Логическое</option>
+                <option value="number">Число</option>
+                <option value="text">Текст</option>
+            </select>
+            <div>
+                <strong>Формальные аргументы</strong>
+                <div id="configFunctionArguments"></div>
+                <button id="configAddFunctionArgument" type="button">Добавить аргумент</button>
+            </div>
+            <label>Выражение функции</label>
+            <div id="configFunctionExpression" class="config-complex-editor"></div>
+            <div class="form-row">
+                <button class="primary" type="submit">Сохранить функцию</button>
+                <button id="configCancelFunction" type="button">Отмена</button>
+            </div>
+        </form>
     </section>
 
     <!-- ======================= ОКНА ======================= -->
@@ -423,15 +467,64 @@
             </div>
         </form>
     </div>
+    <!-- Окно параметра конфигурации: вставить в home.html перед <article id="orderPrintDocument" ...> -->
+    <div id="paramModal" class="modal" hidden>
+        <h3 id="paramModalTitle">Добавить параметр</h3>
+        <form id="paramForm" novalidate>
+            <div class="field">
+                <label for="paramKey">Ключ (латиница, цифры, _):</label>
+                <input type="text" id="paramKey" autocomplete="off" placeholder="например, diameter">
+                <small class="muted">Используется в правилах. После создания не меняется.</small>
+            </div>
 
+            <div class="field">
+                <label for="paramLabel">Название:</label>
+                <input type="text" id="paramLabel" autocomplete="off" placeholder="например, Диаметр, мм">
+            </div>
+
+            <div class="field">
+                <label for="paramType">Тип значения:</label>
+                <select id="paramType">
+                    <option value="number">number</option>
+                    <option value="integer">integer</option>
+                    <option value="text">text</option>
+                    <option value="enum">enum</option>
+                    <option value="boolean">boolean</option>
+                </select>
+            </div>
+
+            <div id="paramRangeFields">
+                <div class="field">
+                    <label for="paramMin">Минимум (необязательно):</label>
+                    <input type="number" id="paramMin" step="any">
+                </div>
+                <div class="field">
+                    <label for="paramMax">Максимум (необязательно):</label>
+                    <input type="number" id="paramMax" step="any">
+                </div>
+            </div>
+
+            <div class="field" id="paramChoicesField" hidden>
+                <label for="paramChoices">Варианты (каждый с новой строки):</label>
+                <textarea id="paramChoices" rows="4" style="width:100%;box-sizing:border-box;padding:.4em .6em;font:inherit;border:1px solid #b8c4d6;border-radius:6px;"></textarea>
+            </div>
+
+            <p id="paramFormError" class="error" hidden></p>
+
+            <div class="modal-buttons">
+                <button type="button" class="cancel-btn" id="paramCancel">Отмена</button>
+                <button type="submit" id="paramSubmit">Добавить</button>
+            </div>
+        </form>
+    </div>
     <article id="orderPrintDocument" aria-label="Печатная форма заказа"></article>
 
     <script src="{% static 'js/common.js' %}?v=202611080037"></script>
     <script src="{% static 'js/home.js' %}?v=202611080326"></script>
     <script src="{% static 'js/bom.js' %}?v=202611072219"></script>
     <script src="{% static 'js/route.js' %}?v=202611210700"></script>
-    <script src="{% static 'js/configurator.js' %}?v=202611290001"></script>
-    <script src="{% static 'js/refs.js' %}?v=202611080046"></script>
+    <script src="{% static 'js/configurator.js' %}?v=202612070630"></script>
+    <script src="{% static 'js/refs.js' %}?v=202612070630"></script>
     <script src="{% static 'js/refs_process.js' %}?v=202611180001"></script>
     <script>
         window.addEventListener('load', function () {
