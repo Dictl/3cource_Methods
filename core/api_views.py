@@ -2,6 +2,7 @@ import json
 import re
 from datetime import date
 from decimal import Decimal
+from math import isfinite
 from django.shortcuts import get_object_or_404
 from django.http import JsonResponse
 from django.views.decorators.http import require_http_methods
@@ -9,7 +10,8 @@ from core.models import (
     ClassifierNode, Product, EnumDefinition, EnumValue, ProductAttributeValue,
     ParameterDefinition, ProductParameterValue, ParameterNumericConstraint,
     Unit, UnitDimension, ConfigurationTemplate, ConfigurationRule,
-    ConfigurationFunction, ConfigurationVariant, CustomerOrder, CustomerOrderLine
+    ConfigurationFunction, ConfigurationVariant, CustomerOrder, CustomerOrderLine,
+    ConfigurationSlot, ConfigurationVariantComponent, ConfigurationDefaultRule
 )
 from django.db import connection, DatabaseError, transaction
 from django.views.decorators.csrf import csrf_exempt
@@ -77,6 +79,8 @@ from .service import (
     route_operations_report,
     calc_labor,
     calc_cost,
+    save_configuration_slots,
+    get_effective_class_parameters,
 )
 from .service import (
     get_routable_products, get_routes, get_route_details,
@@ -165,17 +169,45 @@ def _order_data(order, include_lines=False):
     return data
 
 
+def _configuration_slots_data(product_id):
+    slots = (ConfigurationSlot.objects.filter(product_id=product_id)
+             .select_related("classifier_node").order_by("position_no", "id"))
+    return [{
+        "id": slot.id, "key": slot.key, "label": slot.label,
+        "classifier_node_id": slot.classifier_node_id,
+        "classifier_node_name": slot.classifier_node.name,
+        "is_required": slot.is_required,
+        "quantity": float(slot.quantity),
+        "position_no": slot.position_no,
+        "parameters": get_effective_class_parameters(slot.classifier_node_id),
+    } for slot in slots]
+
+
+def _configuration_slots_map(product_id):
+    return {
+        slot.key: {row["param_id"]: row["value_type"]
+                   for row in get_effective_class_parameters(slot.classifier_node_id)}
+        for slot in ConfigurationSlot.objects.filter(product_id=product_id)
+    }
+
+
 @require_http_methods(["GET"])
 def api_configuration(request, product_id):
     template = ConfigurationTemplate.objects.filter(product_id=product_id).first()
-    rules = list(ConfigurationRule.objects.filter(product_id=product_id).values("id", "name", "expression"))
+    rules = list(ConfigurationRule.objects.filter(product_id=product_id).values("id", "name", "expression", "description"))
     functions = list(ConfigurationFunction.objects.order_by("id").values("id", "name", "arguments", "return_type", "expression"))
-    return JsonResponse({"ok": True, "data": {"template": template.parameters if template else [], "has_template": template is not None, "rules": rules, "functions": functions}})
+    return JsonResponse({"ok": True, "data": {
+        "template": template.parameters if template else [],
+        "has_template": template is not None,
+        "rules": rules, "functions": functions,
+        "slots": _configuration_slots_data(product_id),
+    }})
 
 
 _CONFIGURATION_TYPES = {"number": "number", "integer": "number", "text": "text",
                         "enum": "text", "boolean": "boolean"}
 _CONFIGURATION_FUNCTION_TYPES = {"number", "integer", "text", "boolean"}
+_PARAMETER_VALUE_TYPES = {"int": "number", "real": "number", "str": "text", "enum": "text"}
 
 
 def _configuration_function_map():
@@ -185,10 +217,26 @@ def _configuration_function_map():
     }
 
 
-def _validate_configuration_expression(expression, parameters, functions, formal_arguments=None, depth=0, allow_parameters=True):
+def _validate_configuration_expression(expression, parameters, functions, formal_arguments=None, depth=0, allow_parameters=True, slots=None):
     if depth > 32 or not isinstance(expression, dict):
         raise ValueError("Некорректное или слишком вложенное выражение")
     formal_arguments = formal_arguments or {}
+    if set(expression) == {"slot_param"}:
+        if not allow_parameters:
+            raise ValueError("Ссылка на параметр компонента допустима только в правилах изделия")
+        ref = expression["slot_param"]
+        if not isinstance(ref, dict) or not isinstance(ref.get("slot"), str) or type(ref.get("param_id")) is not int:
+            raise ValueError("Некорректная ссылка на параметр компонента")
+        slots = slots or {}
+        if ref["slot"] not in slots:
+            raise ValueError("Правило ссылается на неизвестную позицию шаблона")
+        if ref["param_id"] not in slots[ref["slot"]]:
+            raise ValueError("Правило ссылается на неизвестный параметр компонента")
+        return _PARAMETER_VALUE_TYPES[slots[ref["slot"]][ref["param_id"]]]
+    if set(expression) == {"total_weight"}:
+        if not allow_parameters:
+            raise ValueError("Вес сборки допустим только в правилах изделия")
+        return "number"
     if set(expression) == {"param"}:
         key = expression["param"]
         if not allow_parameters or not isinstance(key, str) or key not in parameters:
@@ -220,7 +268,7 @@ def _validate_configuration_expression(expression, parameters, functions, formal
         if not isinstance(actuals, list) or len(actuals) != len(formals):
             raise ValueError("Неверное количество аргументов функции «%s»" % function["name"])
         for actual, formal in zip(actuals, formals):
-            actual_type = _validate_configuration_expression(actual, parameters, functions, formal_arguments, depth + 1, allow_parameters)
+            actual_type = _validate_configuration_expression(actual, parameters, functions, formal_arguments, depth + 1, allow_parameters, slots)
             if actual_type != _CONFIGURATION_TYPES[formal["type"]]:
                 raise ValueError("Неверный тип аргумента «%s» функции «%s»" % (formal["label"], function["name"]))
         return function["return_type"]
@@ -234,7 +282,7 @@ def _validate_configuration_expression(expression, parameters, functions, formal
                "div": (2, 2), "if": (3, 3), "ratio_in_range": (4, 4)}
     if op not in arities or len(args) < arities[op][0] or (arities[op][1] is not None and len(args) > arities[op][1]):
         raise ValueError("Неизвестная операция или неверное количество аргументов")
-    types = [_validate_configuration_expression(arg, parameters, functions, formal_arguments, depth + 1, allow_parameters) for arg in args]
+    types = [_validate_configuration_expression(arg, parameters, functions, formal_arguments, depth + 1, allow_parameters, slots) for arg in args]
     if op in ("and", "or", "not"):
         if any(value != "boolean" for value in types):
             raise ValueError("Логические операции требуют логические аргументы")
@@ -354,9 +402,15 @@ def api_save_configuration_template(request):
                 raise ValueError("Неизвестный тип параметра")
             if parameter["type"] == "enum" and not isinstance(parameter.get("choices"), list):
                 raise ValueError("Для перечисления задайте список вариантов")
+            if "required" in parameter and not isinstance(parameter["required"], bool):
+                raise ValueError("Признак обязательности параметра должен быть логическим")
+            if "group" in parameter and (not isinstance(parameter["group"], str) or not parameter["group"].strip()):
+                raise ValueError("Группа параметра должна быть непустой строкой")
             keys.add(parameter["key"])
         ConfigurationTemplate.objects.update_or_create(product_id=product_id, defaults={"parameters": parameters})
-        return JsonResponse({"ok": True, "data": parameters})
+        if "slots" in payload:
+            save_configuration_slots(product_id, payload["slots"])
+        return JsonResponse({"ok": True, "data": {"parameters": parameters, "slots": _configuration_slots_data(product_id)}})
     except (ValueError, TypeError, KeyError, Product.DoesNotExist, DatabaseError) as e:
         return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
 
@@ -372,17 +426,19 @@ def api_configuration_rules(request):
         product_id = int(payload["product_id"])
         Product.objects.get(pk=product_id)
         name, expression = payload["name"].strip(), payload["expression"]
+        description = (payload.get("description") or "").strip()
         if not name or not isinstance(expression, dict):
             raise ValueError("Нужны название и JSON-выражение правила")
         result_type = _validate_configuration_expression(
-            expression, _configuration_parameter_types(product_id), _configuration_function_map()
+            expression, _configuration_parameter_types(product_id), _configuration_function_map(),
+            slots=_configuration_slots_map(product_id)
         )
         if result_type != "boolean":
             raise ValueError("Правило должно возвращать логическое значение")
         if ConfigurationRule.objects.filter(product_id=product_id, name__iexact=name).exists():
             raise ValueError("Правило с таким названием уже существует для этого изделия")
-        rule = ConfigurationRule.objects.create(product_id=product_id, name=name, expression=expression)
-        return JsonResponse({"ok": True, "data": {"id": rule.id, "name": rule.name, "expression": rule.expression}})
+        rule = ConfigurationRule.objects.create(product_id=product_id, name=name, expression=expression, description=description)
+        return JsonResponse({"ok": True, "data": {"id": rule.id, "name": rule.name, "expression": rule.expression, "description": rule.description}})
     except (ValueError, TypeError, AttributeError, KeyError, Product.DoesNotExist, DatabaseError) as e:
         return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
 
@@ -403,10 +459,12 @@ def api_configuration_rule_detail(request, rule_id):
         payload = _parse_json(request)
         name = payload["name"].strip()
         expression = payload["expression"]
+        description = (payload.get("description") or "").strip()
         if not name or not isinstance(expression, dict):
             raise ValueError("Нужны название и JSON-выражение правила")
         result_type = _validate_configuration_expression(
-            expression, _configuration_parameter_types(rule.product_id), _configuration_function_map()
+            expression, _configuration_parameter_types(rule.product_id), _configuration_function_map(),
+            slots=_configuration_slots_map(rule.product_id)
         )
         if result_type != "boolean":
             raise ValueError("Правило должно возвращать логическое значение")
@@ -414,8 +472,9 @@ def api_configuration_rule_detail(request, rule_id):
             raise ValueError("Правило с таким названием уже существует для этого изделия")
         rule.name = name
         rule.expression = expression
-        rule.save(update_fields=["name", "expression"])
-        return JsonResponse({"ok": True, "data": {"id": rule.id, "name": rule.name, "expression": rule.expression}})
+        rule.description = description
+        rule.save(update_fields=["name", "expression", "description"])
+        return JsonResponse({"ok": True, "data": {"id": rule.id, "name": rule.name, "expression": rule.expression, "description": rule.description}})
     except (ValueError, TypeError, AttributeError, KeyError, DatabaseError) as e:
         return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
 
@@ -512,10 +571,14 @@ def api_check_configuration(request):
     try:
         payload = _parse_json(request)
         product_id, parameters = int(payload["product_id"]), payload["parameters"]
+        components = payload.get("components") or {}
         with connection.cursor() as cursor:
-            cursor.execute("SELECT check_constraints(%s, %s::jsonb)", [product_id, json.dumps(parameters)])
-            valid = cursor.fetchone()[0]
-        return JsonResponse({"ok": True, "data": {"valid": valid}})
+            cursor.execute("SELECT check_configuration_report(%s, %s::jsonb, %s::jsonb)",
+                           [product_id, json.dumps(parameters), json.dumps(components)])
+            report = cursor.fetchone()[0]
+        if isinstance(report, str):
+            report = json.loads(report)
+        return JsonResponse({"ok": True, "data": report})
     except (ValueError, KeyError, DatabaseError) as e:
         return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
 
@@ -536,9 +599,18 @@ def api_create_configuration_variant(request):
         used_variant_ids = set(CustomerOrderLine.objects.filter(
             variant__product_id=product_id
         ).values_list("variant_id", flat=True))
+        components_by_variant = {}
+        for vc in (ConfigurationVariantComponent.objects.filter(variant__product_id=product_id)
+                   .select_related("slot", "component").order_by("slot__position_no", "slot__id")):
+            components_by_variant.setdefault(vc.variant_id, []).append({
+                "slot_key": vc.slot.key, "slot_label": vc.slot.label,
+                "component_id": vc.component_id, "component_name": vc.component.name,
+                "quantity": float(vc.slot.quantity),
+            })
         return JsonResponse({"ok": True, "data": [{
             "id": variant.id,
             "parameters": variant.parameters,
+            "components": components_by_variant.get(variant.id, []),
             "created_at": variant.created_at.isoformat(),
             "used_in_order": variant.id in used_variant_ids,
         } for variant in variants]})
@@ -546,8 +618,10 @@ def api_create_configuration_variant(request):
     try:
         payload = _parse_json(request)
         product_id, parameters = int(payload["product_id"]), payload["parameters"]
+        components = payload.get("components") or {}
         with connection.cursor() as cursor:
-            cursor.execute("SELECT create_variant(%s, %s::jsonb)", [product_id, json.dumps(parameters)])
+            cursor.execute("SELECT create_variant(%s, %s::jsonb, %s::jsonb)",
+                           [product_id, json.dumps(parameters), json.dumps(components)])
             variant_id = cursor.fetchone()[0]
         return JsonResponse({"ok": True, "data": {"id": variant_id}})
     except (ValueError, KeyError, DatabaseError) as e:
@@ -599,6 +673,120 @@ def api_delete_configuration_template(request, product_id):
     except DatabaseError as e:
         return _json_error(_db_message(e))
     return JsonResponse({"ok": True})
+
+
+"Спецификация сборки варианта: иерархический список выбранных компонентов и их состава"
+@require_http_methods(["GET"])
+def api_variant_bom(request, variant_id):
+    variant = ConfigurationVariant.objects.filter(pk=variant_id).first()
+    if variant is None:
+        return _json_error("Вариант исполнения не найден", 404)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT lvl, slot_key, slot_label, component_id, designation, name, "
+            "       product_type_code, quantity, unit, path FROM variant_bom(%s)", [variant_id])
+        columns = [c[0] for c in cursor.description]
+        rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    for row in rows:
+        if row["quantity"] is not None:
+            row["quantity"] = float(row["quantity"])
+    return JsonResponse({"ok": True, "data": {
+        "variant_id": variant_id, "product_id": variant.product_id, "rows": rows}})
+
+
+"Ведомость материалов варианта: сводное количество и стоимость каждого ресурса на партию"
+@require_http_methods(["GET"])
+def api_variant_materials(request, variant_id):
+    variant = ConfigurationVariant.objects.filter(pk=variant_id).first()
+    if variant is None:
+        return _json_error("Вариант исполнения не найден", 404)
+    try:
+        quantity = float(request.GET.get("quantity", "1"))
+        if not isfinite(quantity) or quantity <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return _json_error("Количество должно быть положительным числом")
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT component_id, designation, name, classifier_node_id, class_name, "
+            "       product_type_code, total_quantity, unit, total_cost FROM variant_materials(%s, %s)",
+            [variant_id, quantity])
+        columns = [c[0] for c in cursor.description]
+        rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    for row in rows:
+        row["total_quantity"] = float(row["total_quantity"]) if row["total_quantity"] is not None else None
+        row["total_cost"] = float(row["total_cost"]) if row["total_cost"] is not None else None
+    return JsonResponse({"ok": True, "data": {
+        "variant_id": variant_id, "quantity": quantity, "rows": rows}})
+
+
+"Библиотека правил по умолчанию: базовые правила совместимости для привязки к шаблонам"
+@require_http_methods(["GET", "POST"])
+def api_configuration_default_rules(request):
+    if request.method == "GET":
+        return JsonResponse({"ok": True, "data": list(
+            ConfigurationDefaultRule.objects.order_by("id").values("id", "name", "expression", "description"))})
+    try:
+        payload = _parse_json(request)
+        name = payload["name"].strip()
+        expression = payload["expression"]
+        description = (payload.get("description") or "").strip()
+        if not name or not isinstance(expression, dict):
+            raise ValueError("Укажите название и JSON-выражение правила")
+        if ConfigurationDefaultRule.objects.filter(name__iexact=name).exists():
+            raise ValueError("Правило с таким названием уже есть в библиотеке")
+        rule = ConfigurationDefaultRule.objects.create(name=name, expression=expression, description=description)
+        return JsonResponse({"ok": True, "data": {
+            "id": rule.id, "name": rule.name, "expression": rule.expression, "description": rule.description}})
+    except (ValueError, TypeError, AttributeError, KeyError, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
+
+
+@require_http_methods(["DELETE"])
+def api_configuration_default_rule_detail(request, rule_id):
+    rule = ConfigurationDefaultRule.objects.filter(pk=rule_id).first()
+    if rule is None:
+        return _json_error("Правило не найдено", 404)
+    rule.delete()
+    return JsonResponse({"ok": True})
+
+
+"Привязка правил по умолчанию к шаблону: копирование с проверкой на параметры и слоты изделия"
+@require_http_methods(["POST"])
+def api_apply_default_rules(request):
+    try:
+        payload = _parse_json(request)
+        product_id = int(payload["product_id"])
+        if not ConfigurationTemplate.objects.filter(product_id=product_id).exists():
+            raise ValueError("Сначала сохраните шаблон параметров изделия")
+        rule_ids = payload.get("rule_ids")
+        defaults = ConfigurationDefaultRule.objects.order_by("id")
+        if rule_ids is not None:
+            defaults = defaults.filter(id__in=rule_ids)
+        parameter_types = _configuration_parameter_types(product_id)
+        functions = _configuration_function_map()
+        slots = _configuration_slots_map(product_id)
+        created = []
+        with transaction.atomic():
+            for default in defaults:
+                if ConfigurationRule.objects.filter(product_id=product_id, name__iexact=default.name).exists():
+                    continue
+                try:
+                    result_type = _validate_configuration_expression(
+                        default.expression, parameter_types, functions, slots=slots)
+                    if result_type != "boolean":
+                        raise ValueError("правило должно возвращать логическое значение")
+                except ValueError as e:
+                    raise ValueError("Правило «%s» не подходит шаблону: %s" % (default.name, e))
+                rule = ConfigurationRule.objects.create(
+                    product_id=product_id, name=default.name,
+                    expression=default.expression, description=default.description)
+                created.append({"id": rule.id, "name": rule.name})
+        return JsonResponse({"ok": True, "data": {"created": created}})
+    except (ValueError, TypeError, KeyError, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
+
+
 @require_http_methods(["GET"])
 def api_orders(request):
     return JsonResponse({"ok": True, "data": [_order_data(order) for order in CustomerOrder.objects.order_by("-created_at")]})
@@ -769,6 +957,9 @@ def _serialize_parameter_definition(pd):
         "unit_symbol": pd.unit.symbol if pd.unit else None,
         "value_type": pd.value_type,
         "sort_order": pd.sort_order,
+        "is_required": pd.is_required,
+        "param_group": pd.param_group,
+        "overrides_id": pd.overrides_id,
     }
     if pd.value_type in ("int", "real"):
         constraint = ParameterNumericConstraint.objects.filter(
@@ -777,9 +968,23 @@ def _serialize_parameter_definition(pd):
         result["min_value"] = float(constraint.min_value) if constraint else 0
         result["max_value"] = float(constraint.max_value) if constraint else None
     if pd.value_type == "enum":
-        enum_definition = EnumDefinition.objects.filter(
-            classifier_node_id=pd.classifier_node_id
-        ).first()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "WITH RECURSIVE anc AS ("
+                "  SELECT id, parent_id, 0 AS d FROM classifier_node WHERE id = %s"
+                "  UNION ALL"
+                "  SELECT cn.id, cn.parent_id, anc.d + 1 FROM classifier_node cn JOIN anc ON cn.id = anc.parent_id"
+                ") SELECT ed.id FROM anc JOIN enum_definition ed ON ed.classifier_node_id = anc.id "
+                "ORDER BY anc.d LIMIT 1",
+                [pd.classifier_node_id],
+            )
+            row = cursor.fetchone()
+            enum_definition = EnumDefinition.objects.filter(id=row[0]).first() if row else None
+            cursor.execute(
+                "SELECT enum_value_id FROM parameter_enum_allowed WHERE parameter_definition_id = %s",
+                [pd.id],
+            )
+            result["allowed_enum_value_ids"] = [r[0] for r in cursor.fetchall()]
         result["enum_values"] = [
             _serialize_enum_value(value)
             for value in EnumValue.objects.filter(
@@ -1428,13 +1633,16 @@ def api_create_parameter(request):
         pd = create_parameter_definition(
             classifier_node_id=payload.get("classifier_node_id"),
             name=payload.get("name"),
-            unit_id=payload.get("unit_id"),
+            unit_id=payload.get("unit_id") or None,
             value_type=payload.get("value_type"),
             sort_order=payload.get("sort_order", 0),
+            is_required=payload.get("is_required", False),
+            param_group=payload.get("param_group"),
+            overrides_id=payload.get("overrides_id"),
         )
         return JsonResponse({"ok": True, "data": _serialize_parameter_definition(pd)})
-    except (TypeError, ValueError) as e:
-        return _json_error(str(e))
+    except (TypeError, ValueError, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
 
 "Обновить параметр (parameter_definition) по id"
 @csrf_exempt
@@ -1445,13 +1653,16 @@ def api_update_parameter(request):
         pd = update_parameter_definition(
             parameter_definition_id=payload.get("parameter_definition_id"),
             name=payload.get("name"),
-            unit_id=payload.get("unit_id"),
+            unit_id=payload.get("unit_id") or None,
             value_type=payload.get("value_type"),
             sort_order=payload.get("sort_order"),
+            is_required=payload.get("is_required"),
+            param_group=payload.get("param_group"),
+            overrides_id=payload.get("overrides_id"),
         )
         return JsonResponse({"ok": True, "data": _serialize_parameter_definition(pd)})
-    except (TypeError, ValueError) as e:
-        return _json_error(str(e))
+    except (TypeError, ValueError, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
 
 "Удалить параметр (parameter_definition) по id"
 @csrf_exempt
@@ -1781,6 +1992,36 @@ def api_delete_parameter_constraint(request, param_def_id):
         return JsonResponse({"ok": True, "message": "Ограничение удалено"})
     except ParameterNumericConstraint.DoesNotExist:
         return JsonResponse({"ok": True, "message": "Ограничение не существовало"})
+
+"Допустимые значения перечисления параметра (сужение при переопределении). Пустой набор = без ограничений"
+@require_http_methods(["GET", "POST"])
+def api_parameter_enum_allowed(request, param_def_id):
+    pd = ParameterDefinition.objects.filter(pk=param_def_id).first()
+    if pd is None:
+        return _json_error("Параметр не найден", 404)
+    if pd.value_type != "enum":
+        return _json_error("Допустимые значения задаются только для перечислений")
+    if request.method == "GET":
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT enum_value_id FROM parameter_enum_allowed WHERE parameter_definition_id = %s ORDER BY enum_value_id",
+                [param_def_id])
+            ids = [r[0] for r in cursor.fetchall()]
+        return JsonResponse({"ok": True, "data": {"enum_value_ids": ids}})
+    try:
+        payload = _parse_json(request)
+        ids = payload.get("enum_value_ids", [])
+        if not isinstance(ids, list) or any(type(i) is not int for i in ids):
+            raise ValueError("Список допустимых значений должен быть списком идентификаторов")
+        with transaction.atomic(), connection.cursor() as cursor:
+            cursor.execute("DELETE FROM parameter_enum_allowed WHERE parameter_definition_id = %s", [param_def_id])
+            for value_id in ids:
+                cursor.execute(
+                    "INSERT INTO parameter_enum_allowed(parameter_definition_id, enum_value_id) VALUES (%s, %s)",
+                    [param_def_id, value_id])
+        return JsonResponse({"ok": True, "data": {"enum_value_ids": ids}})
+    except (ValueError, TypeError, KeyError, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
 
 # ========== ЧТЕНИЕ ЗНАЧЕНИЙ ПАРАМЕТРОВ ПРОДУКТОВ ==========
 

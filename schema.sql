@@ -3055,9 +3055,1126 @@ END;
 $$;
 -- CONFIGURATION_V15_GLOBAL_FUNCTIONS_END
 
+-- CONFIGURATION_V16_BEGIN
+-- Задание 8: конструктор изделий из библиотеки компонентов.
+-- Переопределение параметров в дочерних классах, обязательность и группы параметров,
+-- слоты компонентов в шаблоне, кросс-компонентные правила, детальный отчёт о нарушениях,
+-- спецификация и ведомость материалов варианта, правила по умолчанию.
+
+-- =====================================================
+-- 16.1. Метаданные параметров и переопределение в потомках
+-- =====================================================
+ALTER TABLE parameter_definition
+    ADD COLUMN IF NOT EXISTS is_required BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS param_group TEXT,
+    ADD COLUMN IF NOT EXISTS overrides_id INTEGER
+        CONSTRAINT parameter_definition_overrides_fkey REFERENCES parameter_definition(id) ON DELETE RESTRICT;
+
+-- Класс p_node входит в поддерево класса p_root (включая сам p_root)
+CREATE OR REPLACE FUNCTION class_in_subtree(p_node INTEGER, p_root INTEGER)
+RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+    WITH RECURSIVE ancestors AS (
+        SELECT id, parent_id FROM classifier_node WHERE id = p_node
+        UNION ALL
+        SELECT cn.id, cn.parent_id FROM classifier_node cn JOIN ancestors a ON cn.id = a.parent_id
+    )
+    SELECT EXISTS (SELECT 1 FROM ancestors WHERE id = p_root);
+$$;
+
+-- Действующие параметры класса: ближайшее определение по имени побеждает (переопределение потомка)
+CREATE OR REPLACE VIEW v_effective_class_parameters AS
+WITH RECURSIVE node_ancestors AS (
+    SELECT id AS node_id, id AS ancestor_id, 0 AS depth FROM classifier_node
+    UNION ALL
+    SELECT na.node_id, cn.parent_id, na.depth + 1
+    FROM node_ancestors na JOIN classifier_node cn ON cn.id = na.ancestor_id
+    WHERE cn.parent_id IS NOT NULL
+)
+SELECT DISTINCT ON (na.node_id, pd.name)
+    na.node_id AS classifier_node_id,
+    pd.id AS parameter_definition_id,
+    pd.name,
+    pd.unit_id,
+    pd.value_type,
+    pd.sort_order,
+    pd.is_required,
+    pd.param_group,
+    pd.overrides_id,
+    na.ancestor_id AS defined_at_node_id,
+    na.depth
+FROM node_ancestors na
+JOIN parameter_definition pd ON pd.classifier_node_id = na.ancestor_id
+ORDER BY na.node_id, pd.name, na.depth;
+
+-- Допустимый числовой диапазон с учётом цепочки переопределений (ближайший заданный)
+CREATE OR REPLACE FUNCTION effective_numeric_range(p_def INTEGER, OUT min_value NUMERIC, OUT max_value NUMERIC)
+LANGUAGE sql STABLE AS $$
+    WITH RECURSIVE chain AS (
+        SELECT id, overrides_id, 0 AS depth FROM parameter_definition WHERE id = p_def
+        UNION ALL
+        SELECT pd.id, pd.overrides_id, c.depth + 1
+        FROM parameter_definition pd JOIN chain c ON pd.id = c.overrides_id
+    )
+    SELECT c.min_value, c.max_value
+    FROM chain ch JOIN parameter_numeric_constraint c ON c.parameter_definition_id = ch.id
+    ORDER BY ch.depth LIMIT 1;
+$$;
+
+-- Ограничение набора значений перечисления (в т.ч. сужение при переопределении)
+CREATE TABLE IF NOT EXISTS parameter_enum_allowed (
+    parameter_definition_id INTEGER NOT NULL REFERENCES parameter_definition(id) ON DELETE CASCADE,
+    enum_value_id           INTEGER NOT NULL REFERENCES enum_value(id) ON DELETE CASCADE,
+    PRIMARY KEY (parameter_definition_id, enum_value_id)
+);
+
+-- Базовое определение параметра (корень цепочки переопределений): правила ссылаются на него
+CREATE OR REPLACE FUNCTION parameter_root_id(p_def INTEGER)
+RETURNS INTEGER LANGUAGE sql STABLE AS $$
+    WITH RECURSIVE chain AS (
+        SELECT id, overrides_id FROM parameter_definition WHERE id = p_def
+        UNION ALL
+        SELECT pd.id, pd.overrides_id FROM parameter_definition pd JOIN chain c ON pd.id = c.overrides_id
+    )
+    SELECT id FROM chain WHERE overrides_id IS NULL LIMIT 1;
+$$;
+
+-- Допустимые значения перечисления с учётом цепочки переопределений (ближайший заданный набор)
+CREATE OR REPLACE FUNCTION effective_enum_allowed(p_def INTEGER)
+RETURNS INTEGER[] LANGUAGE sql STABLE AS $$
+    WITH RECURSIVE chain AS (
+        SELECT id, overrides_id, 0 AS depth FROM parameter_definition WHERE id = p_def
+        UNION ALL
+        SELECT pd.id, pd.overrides_id, c.depth + 1
+        FROM parameter_definition pd JOIN chain c ON pd.id = c.overrides_id
+    ), ranked AS (
+        SELECT ch.depth, a.enum_value_id
+        FROM chain ch JOIN parameter_enum_allowed a ON a.parameter_definition_id = ch.id
+    )
+    SELECT COALESCE(array_agg(enum_value_id) FILTER (WHERE depth = (SELECT MIN(depth) FROM ranked)), ARRAY[]::INTEGER[])
+    FROM ranked;
+$$;
+
+-- Переопределение разрешено только для параметра строго родительского класса с тем же именем, типом и ЕИ
+CREATE OR REPLACE FUNCTION prevent_duplicate_inherited_param()
+RETURNS TRIGGER AS $$
+DECLARE
+    v_target RECORD;
+BEGIN
+    IF EXISTS (SELECT 1 FROM parameter_definition WHERE overrides_id = NEW.id
+               AND (name <> NEW.name OR value_type <> NEW.value_type OR unit_id IS DISTINCT FROM NEW.unit_id)) THEN
+        RAISE EXCEPTION 'Нельзя изменить имя, тип или ЕИ параметра: есть переопределения в дочерних классах';
+    END IF;
+    IF NEW.overrides_id IS NOT NULL THEN
+        IF NEW.overrides_id = NEW.id THEN
+            RAISE EXCEPTION 'Параметр не может переопределять сам себя';
+        END IF;
+        SELECT * INTO v_target FROM parameter_definition WHERE id = NEW.overrides_id;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Переопределяемый параметр не найден';
+        END IF;
+        IF v_target.name <> NEW.name OR v_target.value_type <> NEW.value_type
+           OR v_target.unit_id IS DISTINCT FROM NEW.unit_id THEN
+            RAISE EXCEPTION 'Переопределение должно сохранять имя, тип и единицу измерения параметра';
+        END IF;
+        IF v_target.classifier_node_id = NEW.classifier_node_id
+           OR NOT class_in_subtree(NEW.classifier_node_id, v_target.classifier_node_id) THEN
+            RAISE EXCEPTION 'Переопределять можно только параметр родительского класса';
+        END IF;
+    ELSIF EXISTS (
+        SELECT 1 FROM v_inherited_parameters
+        WHERE classifier_node_id = NEW.classifier_node_id
+          AND name = NEW.name
+          AND parameter_definition_id != NEW.id
+          AND defined_at_node_id != NEW.classifier_node_id
+    ) THEN
+        RAISE EXCEPTION 'Параметр с именем "%" уже существует для этого узла или унаследован от родителя', NEW.name;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Значение проверяется по действующему диапазону (с учётом унаследованных ограничений)
+CREATE OR REPLACE FUNCTION check_numeric_constraint()
+RETURNS TRIGGER AS $$
+DECLARE
+    v_min NUMERIC;
+    v_max NUMERIC;
+    v_val NUMERIC;
+BEGIN
+    IF NEW.value_int IS NULL AND NEW.value_real IS NULL THEN
+        RETURN NEW;
+    END IF;
+    SELECT * INTO v_min, v_max FROM effective_numeric_range(NEW.parameter_definition_id);
+    IF v_min IS NOT NULL THEN
+        v_val := COALESCE(NEW.value_int, NEW.value_real);
+        IF v_val < v_min OR v_val > v_max THEN
+            RAISE EXCEPTION 'Значение параметра % должно быть в диапазоне [%, %]',
+                            NEW.parameter_definition_id, v_min, v_max;
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Диапазон переопределения не может выходить за родительский
+CREATE OR REPLACE FUNCTION check_numeric_constraint_narrowing()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    v_over INTEGER;
+    p_min NUMERIC;
+    p_max NUMERIC;
+BEGIN
+    SELECT overrides_id INTO v_over FROM parameter_definition WHERE id = NEW.parameter_definition_id;
+    IF v_over IS NOT NULL THEN
+        SELECT * INTO p_min, p_max FROM effective_numeric_range(v_over);
+        IF p_min IS NOT NULL AND (NEW.min_value < p_min OR NEW.max_value > p_max) THEN
+            RAISE EXCEPTION 'Диапазон переопределения должен быть внутри родительского [%..%]', p_min, p_max;
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER trg_check_numeric_constraint_narrowing
+BEFORE INSERT OR UPDATE ON parameter_numeric_constraint
+FOR EACH ROW EXECUTE FUNCTION check_numeric_constraint_narrowing();
+
+CREATE OR REPLACE FUNCTION check_enum_allowed_subset()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    v_over INTEGER;
+    v_type TEXT;
+    v_allowed INTEGER[];
+BEGIN
+    SELECT value_type, overrides_id INTO v_type, v_over FROM parameter_definition WHERE id = NEW.parameter_definition_id;
+    IF v_type <> 'enum' THEN
+        RAISE EXCEPTION 'Набор допустимых значений задаётся только для перечислений';
+    END IF;
+    IF v_over IS NOT NULL THEN
+        v_allowed := effective_enum_allowed(v_over);
+        IF v_allowed <> ARRAY[]::INTEGER[] AND NOT NEW.enum_value_id = ANY(v_allowed) THEN
+            RAISE EXCEPTION 'Переопределение может только сужать набор допустимых значений перечисления';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER trg_check_enum_allowed_subset
+BEFORE INSERT OR UPDATE ON parameter_enum_allowed
+FOR EACH ROW EXECUTE FUNCTION check_enum_allowed_subset();
+
+-- При изменении родительского диапазона перепроверяем все дочерние переопределения (только сужение)
+CREATE OR REPLACE FUNCTION revalidate_numeric_overrides()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    affected INTEGER := COALESCE(NEW.parameter_definition_id, OLD.parameter_definition_id);
+    p_min NUMERIC;
+    p_max NUMERIC;
+    child_id INTEGER;
+    c_min NUMERIC;
+    c_max NUMERIC;
+BEGIN
+    SELECT * INTO p_min, p_max FROM effective_numeric_range(affected);
+    IF p_min IS NULL THEN RETURN NULL; END IF;
+    FOR child_id IN
+        WITH RECURSIVE descendants AS (
+            SELECT id FROM parameter_definition WHERE overrides_id = affected
+            UNION ALL
+            SELECT pd.id FROM parameter_definition pd JOIN descendants d ON pd.overrides_id = d.id
+        )
+        SELECT id FROM descendants
+    LOOP
+        SELECT min_value, max_value INTO c_min, c_max FROM parameter_numeric_constraint WHERE parameter_definition_id = child_id;
+        IF c_min IS NOT NULL AND (c_min < p_min OR c_max > p_max) THEN
+            RAISE EXCEPTION 'Диапазон переопределения (параметр %) должен быть внутри родительского [%..%]', child_id, p_min, p_max;
+        END IF;
+    END LOOP;
+    RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER trg_revalidate_numeric_overrides
+AFTER INSERT OR UPDATE OR DELETE ON parameter_numeric_constraint
+FOR EACH ROW EXECUTE FUNCTION revalidate_numeric_overrides();
+
+-- При сужении родительского набора перечисления перепроверяем дочерние наборы
+CREATE OR REPLACE FUNCTION revalidate_enum_overrides()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    affected INTEGER := COALESCE(NEW.parameter_definition_id, OLD.parameter_definition_id);
+    p_allowed INTEGER[];
+    child_id INTEGER;
+    c_allowed INTEGER[];
+BEGIN
+    p_allowed := effective_enum_allowed(affected);
+    IF p_allowed = ARRAY[]::INTEGER[] THEN RETURN NULL; END IF;
+    FOR child_id IN
+        WITH RECURSIVE descendants AS (
+            SELECT id FROM parameter_definition WHERE overrides_id = affected
+            UNION ALL
+            SELECT pd.id FROM parameter_definition pd JOIN descendants d ON pd.overrides_id = d.id
+        )
+        SELECT id FROM descendants
+    LOOP
+        SELECT COALESCE(array_agg(enum_value_id), ARRAY[]::INTEGER[]) INTO c_allowed
+        FROM parameter_enum_allowed WHERE parameter_definition_id = child_id;
+        IF c_allowed <> ARRAY[]::INTEGER[] AND NOT c_allowed <@ p_allowed THEN
+            RAISE EXCEPTION 'Набор переопределения (параметр %) должен быть подмножеством родительского', child_id;
+        END IF;
+    END LOOP;
+    RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER trg_revalidate_enum_overrides
+AFTER INSERT OR UPDATE OR DELETE ON parameter_enum_allowed
+FOR EACH ROW EXECUTE FUNCTION revalidate_enum_overrides();
+
+CREATE OR REPLACE FUNCTION check_parameter_allowed_value()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    v_allowed INTEGER[];
+BEGIN
+    IF NEW.value_enum_id IS NOT NULL THEN
+        v_allowed := effective_enum_allowed(NEW.parameter_definition_id);
+        IF v_allowed <> ARRAY[]::INTEGER[] AND NOT NEW.value_enum_id = ANY(v_allowed) THEN
+            RAISE EXCEPTION 'Недопустимое значение перечисления для параметра %', NEW.parameter_definition_id;
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER trg_check_parameter_allowed_value
+BEFORE INSERT OR UPDATE ON product_parameter_value
+FOR EACH ROW EXECUTE FUNCTION check_parameter_allowed_value();
+
+-- Значение хранится под действующим определением параметра класса изделия
+CREATE OR REPLACE FUNCTION check_parameter_belongs_to_product_class()
+RETURNS TRIGGER AS $$
+DECLARE
+    v_product_node_id INTEGER;
+    v_param_name TEXT;
+    v_effective INTEGER;
+BEGIN
+    SELECT classifier_node_id INTO v_product_node_id FROM product WHERE id = NEW.product_id;
+    SELECT name INTO v_param_name FROM parameter_definition WHERE id = NEW.parameter_definition_id;
+    SELECT parameter_definition_id INTO v_effective
+    FROM v_effective_class_parameters
+    WHERE classifier_node_id = v_product_node_id AND name = v_param_name;
+    IF v_effective IS NULL THEN
+        RAISE EXCEPTION 'Параметр (node_id=%) не принадлежит классу продукта (node_id=%)',
+                        NEW.parameter_definition_id, v_product_node_id;
+    END IF;
+    IF v_effective <> NEW.parameter_definition_id THEN
+        RAISE EXCEPTION 'Параметр «%» переопределён в классе изделия: используйте параметр id=%', v_param_name, v_effective;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- =====================================================
+-- 16.2. Шаблон как скелетная спецификация: слоты компонентов
+-- =====================================================
+CREATE TABLE IF NOT EXISTS configuration_slot (
+    id                 SERIAL PRIMARY KEY,
+    product_id         INTEGER NOT NULL REFERENCES configuration_template(product_id) ON DELETE CASCADE,
+    key                TEXT NOT NULL CHECK (key ~ '^[A-Za-z_][A-Za-z0-9_]*$'),
+    label              TEXT NOT NULL CHECK (btrim(label) <> ''),
+    classifier_node_id INTEGER NOT NULL REFERENCES classifier_node(id) ON DELETE RESTRICT,
+    is_required        BOOLEAN NOT NULL DEFAULT TRUE,
+    quantity           NUMERIC(18,6) NOT NULL DEFAULT 1 CHECK (quantity > 0),
+    position_no        INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (product_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS configuration_variant_component (
+    id           SERIAL PRIMARY KEY,
+    variant_id   INTEGER NOT NULL REFERENCES configuration_variant(id) ON DELETE CASCADE,
+    slot_id      INTEGER NOT NULL REFERENCES configuration_slot(id) ON DELETE RESTRICT,
+    component_id INTEGER NOT NULL REFERENCES product(id) ON DELETE RESTRICT,
+    UNIQUE (variant_id, slot_id)
+);
+CREATE INDEX IF NOT EXISTS configuration_variant_component_variant_idx ON configuration_variant_component(variant_id);
+
+-- Обязательные параметры класса компонента, которые не заполнены
+CREATE OR REPLACE FUNCTION component_missing_required_params(p_product_id INTEGER)
+RETURNS TEXT[] LANGUAGE sql STABLE AS $$
+    SELECT COALESCE(array_agg(ep.name ORDER BY ep.sort_order, ep.parameter_definition_id), ARRAY[]::TEXT[])
+    FROM v_effective_class_parameters ep
+    JOIN product p ON p.id = p_product_id AND p.classifier_node_id = ep.classifier_node_id
+    WHERE ep.is_required
+      AND NOT EXISTS (SELECT 1 FROM product_parameter_value v
+                      WHERE v.product_id = p_product_id AND v.parameter_definition_id = ep.parameter_definition_id);
+$$;
+
+CREATE OR REPLACE FUNCTION check_variant_component()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    v_template_product INTEGER;
+    v_slot RECORD;
+    v_product RECORD;
+    v_missing TEXT[];
+BEGIN
+    SELECT product_id INTO v_template_product FROM configuration_variant WHERE id = NEW.variant_id;
+    SELECT * INTO v_slot FROM configuration_slot WHERE id = NEW.slot_id;
+    IF v_slot.product_id IS DISTINCT FROM v_template_product THEN
+        RAISE EXCEPTION 'Позиция не принадлежит шаблону варианта исполнения';
+    END IF;
+    SELECT * INTO v_product FROM product WHERE id = NEW.component_id;
+    IF v_product.id = v_template_product THEN
+        RAISE EXCEPTION 'Изделие не может быть компонентом самого себя';
+    END IF;
+    IF NOT class_in_subtree(v_product.classifier_node_id, v_slot.classifier_node_id) THEN
+        RAISE EXCEPTION 'Компонент «%» не относится к классу позиции «%»', v_product.name, v_slot.label;
+    END IF;
+    v_missing := component_missing_required_params(NEW.component_id);
+    IF v_missing <> ARRAY[]::TEXT[] THEN
+        RAISE EXCEPTION 'У компонента «%» не заполнены обязательные параметры: %', v_product.name, array_to_string(v_missing, ', ');
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER configuration_variant_component_check
+BEFORE INSERT OR UPDATE ON configuration_variant_component
+FOR EACH ROW EXECUTE FUNCTION check_variant_component();
+
+-- =====================================================
+-- 16.3. Кросс-компонентные выражения и контекст конфигурации
+-- =====================================================
+-- Контекст: для каждой выбранной позиции — компонент, его вес (кг) и значения параметров класса
+CREATE OR REPLACE FUNCTION configuration_context(p_product_id INTEGER, p_components JSONB)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    slot RECORD;
+    prod RECORD;
+    ep RECORD;
+    v RECORD;
+    context JSONB := '{}'::JSONB;
+    params JSONB;
+    names JSONB;
+    value JSONB;
+    pid INTEGER;
+    root_id INTEGER;
+BEGIN
+    FOR slot IN SELECT * FROM configuration_slot WHERE product_id = p_product_id ORDER BY position_no, id LOOP
+        IF NOT (p_components ? slot.key) THEN CONTINUE; END IF;
+        pid := (p_components->>slot.key)::INTEGER;
+        SELECT * INTO prod FROM product WHERE id = pid;
+        IF NOT FOUND THEN CONTINUE; END IF;
+        params := '{}'::JSONB;
+        names := '{}'::JSONB;
+        FOR ep IN SELECT * FROM v_effective_class_parameters WHERE classifier_node_id = prod.classifier_node_id LOOP
+            SELECT * INTO v FROM product_parameter_value
+            WHERE product_id = pid AND parameter_definition_id = ep.parameter_definition_id;
+            IF NOT FOUND THEN CONTINUE; END IF;
+            value := CASE ep.value_type
+                WHEN 'str' THEN to_jsonb(v.value_str)
+                WHEN 'int' THEN to_jsonb(v.value_int)
+                WHEN 'real' THEN to_jsonb(v.value_real)
+                WHEN 'enum' THEN (SELECT to_jsonb(COALESCE(ev.value_str, ev.value_int::TEXT, ev.value_real::TEXT))
+                                  FROM enum_value ev WHERE ev.id = v.value_enum_id)
+            END;
+            root_id := parameter_root_id(ep.parameter_definition_id);
+            params := params || jsonb_build_object(root_id::TEXT, value);
+            names := names || jsonb_build_object(root_id::TEXT, ep.name);
+        END LOOP;
+        context := context || jsonb_build_object(slot.key, jsonb_build_object(
+            'label', slot.label,
+            'component_id', pid,
+            'component_name', prod.name,
+            'weight_kg', prod.weight_gram / 1000.0,
+            'quantity', slot.quantity,
+            'params', params,
+            'param_names', names));
+    END LOOP;
+    RETURN context;
+END;
+$$;
+
+-- Ключи позиций, упомянутые в выражении (для отчёта о конфликтующих компонентах)
+CREATE OR REPLACE FUNCTION configuration_expression_slots(p_expression JSONB)
+RETURNS TEXT[] LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    result TEXT[] := ARRAY[]::TEXT[];
+    item JSONB;
+BEGIN
+    IF jsonb_typeof(p_expression) = 'object' THEN
+        IF p_expression ? 'slot_param' AND jsonb_typeof(p_expression->'slot_param') = 'object' THEN
+            result := array_append(result, p_expression->'slot_param'->>'slot');
+        END IF;
+        FOR item IN SELECT value FROM jsonb_each(p_expression) LOOP
+            result := result || configuration_expression_slots(item);
+        END LOOP;
+    ELSIF jsonb_typeof(p_expression) = 'array' THEN
+        FOR item IN SELECT value FROM jsonb_array_elements(p_expression) LOOP
+            result := result || configuration_expression_slots(item);
+        END LOOP;
+    END IF;
+    RETURN result;
+END;
+$$;
+
+-- Вычислитель с контекстом компонентов: узлы {"slot_param":{"slot","param_id"}} и {"total_weight":{}}
+CREATE OR REPLACE FUNCTION eval_configuration_expression(
+    p_expression JSONB, p_parameters JSONB, p_product_id INTEGER,
+    p_formal_arguments JSONB, p_depth INTEGER, p_context JSONB
+)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    op TEXT;
+    args JSONB;
+    arg JSONB;
+    value JSONB;
+    evaluated_args JSONB := '[]'::JSONB;
+    actual_arguments JSONB := '{}'::JSONB;
+    function_row RECORD;
+    formal JSONB;
+    actual JSONB;
+    position INTEGER;
+    slot_key TEXT;
+    param_key TEXT;
+    entry JSONB;
+    total NUMERIC;
+BEGIN
+    IF p_depth > 32 THEN RAISE EXCEPTION 'Слишком большая вложенность выражения или функций'; END IF;
+    IF jsonb_typeof(p_expression) IS DISTINCT FROM 'object' THEN
+        RAISE EXCEPTION 'Узел выражения должен быть объектом JSON';
+    END IF;
+    IF p_expression ? 'slot_param' AND p_expression - 'slot_param' = '{}'::JSONB THEN
+        IF jsonb_typeof(p_expression->'slot_param') IS DISTINCT FROM 'object'
+           OR jsonb_typeof(p_expression->'slot_param'->'slot') IS DISTINCT FROM 'string'
+           OR jsonb_typeof(p_expression->'slot_param'->'param_id') IS DISTINCT FROM 'number' THEN
+            RAISE EXCEPTION 'Некорректная ссылка на параметр компонента';
+        END IF;
+        slot_key := p_expression->'slot_param'->>'slot';
+        param_key := ((p_expression->'slot_param'->>'param_id')::NUMERIC)::INTEGER::TEXT;
+        IF NOT (p_context ? slot_key) THEN
+            RAISE EXCEPTION 'Не выбран компонент в позиции «%»', slot_key;
+        END IF;
+        entry := p_context->slot_key;
+        IF NOT ((entry->'params') ? param_key) THEN
+            RAISE EXCEPTION 'У компонента «%» не заполнен параметр «%»',
+                            entry->>'component_name', COALESCE(entry->'param_names'->>param_key, param_key);
+        END IF;
+        RETURN entry->'params'->param_key;
+    END IF;
+    IF p_expression ? 'total_weight' AND p_expression - 'total_weight' = '{}'::JSONB THEN
+        SELECT COALESCE(SUM((e.value->>'weight_kg')::NUMERIC * (e.value->>'quantity')::NUMERIC), 0) INTO total FROM jsonb_each(p_context) AS e(key, value);
+        RETURN to_jsonb(total);
+    END IF;
+    IF p_expression ? 'arg' AND p_expression - 'arg' = '{}'::JSONB THEN
+        IF jsonb_typeof(p_expression->'arg') IS DISTINCT FROM 'string'
+           OR NOT (p_formal_arguments ? (p_expression->>'arg')) THEN
+            RAISE EXCEPTION 'Неизвестный формальный аргумент: %', p_expression->>'arg';
+        END IF;
+        RETURN p_formal_arguments->(p_expression->>'arg');
+    END IF;
+    IF p_expression ? 'call' AND p_expression - 'call' - 'args' = '{}'::JSONB THEN
+        IF jsonb_typeof(p_expression->'call') IS DISTINCT FROM 'number'
+           OR jsonb_typeof(p_expression->'args') IS DISTINCT FROM 'array' THEN
+            RAISE EXCEPTION 'Некорректный вызов функции';
+        END IF;
+        SELECT * INTO function_row FROM configuration_function
+        WHERE id = (p_expression->>'call')::INTEGER;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Функция не найдена в библиотеке'; END IF;
+        IF jsonb_array_length(p_expression->'args') <> jsonb_array_length(function_row.arguments) THEN
+            RAISE EXCEPTION 'Неверное количество аргументов функции «%»', function_row.name;
+        END IF;
+        FOR formal, position IN
+            SELECT e.argument, e.ordinal::INTEGER
+            FROM jsonb_array_elements(function_row.arguments) WITH ORDINALITY AS e(argument, ordinal)
+        LOOP
+            actual := p_expression->'args'->(position - 1);
+            value := eval_configuration_expression(actual, p_parameters, p_product_id, p_formal_arguments, p_depth + 1, p_context);
+            CASE formal->>'type'
+                WHEN 'number' THEN
+                    IF jsonb_typeof(value) <> 'number' THEN RAISE EXCEPTION 'Аргумент «%» должен быть числом', formal->>'label'; END IF;
+                WHEN 'integer' THEN
+                    IF jsonb_typeof(value) <> 'number' OR value::NUMERIC <> trunc(value::NUMERIC) THEN
+                        RAISE EXCEPTION 'Аргумент «%» должен быть целым числом', formal->>'label';
+                    END IF;
+                WHEN 'text' THEN
+                    IF jsonb_typeof(value) <> 'string' THEN RAISE EXCEPTION 'Аргумент «%» должен быть текстом', formal->>'label'; END IF;
+                WHEN 'boolean' THEN
+                    IF jsonb_typeof(value) <> 'boolean' THEN RAISE EXCEPTION 'Аргумент «%» должен быть логическим', formal->>'label'; END IF;
+                ELSE RAISE EXCEPTION 'Неизвестный тип формального аргумента';
+            END CASE;
+            actual_arguments := actual_arguments || jsonb_build_object(formal->>'key', value);
+        END LOOP;
+        RETURN eval_configuration_expression(
+            function_row.expression, p_parameters, p_product_id, actual_arguments, p_depth + 1, p_context
+        );
+    END IF;
+    IF p_expression ? 'param' OR p_expression ? 'const' THEN
+        RETURN eval_configuration_node(p_expression, p_parameters, p_depth);
+    END IF;
+    op := p_expression->>'op';
+    args := p_expression->'args';
+    IF jsonb_typeof(p_expression->'op') IS DISTINCT FROM 'string'
+       OR jsonb_typeof(args) IS DISTINCT FROM 'array'
+       OR p_expression - 'op' - 'args' <> '{}'::JSONB THEN
+        RAISE EXCEPTION 'Некорректный узел операции';
+    END IF;
+    IF op IN ('and', 'or') THEN
+        IF jsonb_array_length(args) < 2 THEN RAISE EXCEPTION 'Операции И/ИЛИ требуют минимум два аргумента'; END IF;
+        FOR arg IN SELECT e.item FROM jsonb_array_elements(args) AS e(item) LOOP
+            value := eval_configuration_expression(arg, p_parameters, p_product_id, p_formal_arguments, p_depth + 1, p_context);
+            IF jsonb_typeof(value) <> 'boolean' THEN RAISE EXCEPTION 'Для И/ИЛИ нужны логические аргументы'; END IF;
+            IF (op = 'and' AND value = 'false'::JSONB) OR (op = 'or' AND value = 'true'::JSONB) THEN RETURN value; END IF;
+        END LOOP;
+        RETURN to_jsonb(op = 'and');
+    END IF;
+    IF op = 'if' THEN
+        IF jsonb_array_length(args) <> 3 THEN RAISE EXCEPTION 'Операция если требует три аргумента'; END IF;
+        value := eval_configuration_expression(args->0, p_parameters, p_product_id, p_formal_arguments, p_depth + 1, p_context);
+        IF jsonb_typeof(value) <> 'boolean' THEN RAISE EXCEPTION 'Условие если должно быть логическим'; END IF;
+        RETURN eval_configuration_expression(
+            args->(CASE WHEN value = 'true'::JSONB THEN 1 ELSE 2 END),
+            p_parameters, p_product_id, p_formal_arguments, p_depth + 1, p_context
+        );
+    END IF;
+    FOR arg IN SELECT e.item FROM jsonb_array_elements(args) AS e(item) LOOP
+        value := eval_configuration_expression(arg, p_parameters, p_product_id, p_formal_arguments, p_depth + 1, p_context);
+        evaluated_args := evaluated_args || jsonb_build_array(jsonb_build_object('const', value));
+    END LOOP;
+    RETURN eval_configuration_node(jsonb_build_object('op', op, 'args', evaluated_args), p_parameters, p_depth);
+END;
+$$;
+
+-- Совместимость со старыми вызовами без контекста компонентов
+CREATE OR REPLACE FUNCTION eval_configuration_expression(
+    p_expression JSONB, p_parameters JSONB, p_product_id INTEGER,
+    p_formal_arguments JSONB, p_depth INTEGER
+)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN eval_configuration_expression(p_expression, p_parameters, p_product_id, p_formal_arguments, p_depth, '{}'::JSONB);
+END;
+$$;
+
+-- =====================================================
+-- 16.4. Детальный отчёт о проверке конфигурации
+-- =====================================================
+ALTER TABLE configuration_rule ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+
+CREATE OR REPLACE FUNCTION check_configuration_report(p_product_id INTEGER, p_parameters JSONB, p_components JSONB DEFAULT '{}'::JSONB)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    specs JSONB;
+    spec JSONB;
+    param_key TEXT;
+    kind TEXT;
+    val JSONB;
+    label TEXT;
+    slot RECORD;
+    comp_id INTEGER;
+    prod RECORD;
+    missing TEXT[];
+    issues JSONB := '[]'::JSONB;
+    valid_components JSONB := '{}'::JSONB;
+    context JSONB;
+    rule RECORD;
+    result JSONB;
+    involved JSONB;
+    k TEXT;
+    rec TEXT;
+BEGIN
+    SELECT parameters INTO specs FROM configuration_template WHERE product_id = p_product_id;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Для изделия % не настроен конфигуратор', p_product_id; END IF;
+    IF jsonb_typeof(p_parameters) IS DISTINCT FROM 'object' THEN
+        RAISE EXCEPTION 'Значения параметров должны быть объектом JSON';
+    END IF;
+    IF jsonb_typeof(p_components) IS DISTINCT FROM 'object' THEN
+        RAISE EXCEPTION 'Компоненты должны быть объектом JSON';
+    END IF;
+
+    FOR param_key IN SELECT key FROM jsonb_object_keys(p_parameters) AS t(key) LOOP
+        IF NOT EXISTS (SELECT FROM jsonb_array_elements(specs) AS s(value) WHERE value->>'key' = param_key) THEN
+            issues := issues || jsonb_build_array(jsonb_build_object(
+                'kind', 'parameter', 'param', param_key,
+                'message', 'Параметр «' || param_key || '» отсутствует в шаблоне',
+                'recommendation', 'Удалите лишний параметр из конфигурации'));
+        END IF;
+    END LOOP;
+
+    FOR spec IN SELECT value FROM jsonb_array_elements(specs) LOOP
+        param_key := spec->>'key';
+        kind := spec->>'type';
+        val := p_parameters->param_key;
+        label := COALESCE(spec->>'label', param_key);
+        IF val IS NULL OR val = 'null'::JSONB THEN
+            IF COALESCE((spec->>'required')::BOOLEAN, TRUE) THEN
+                issues := issues || jsonb_build_array(jsonb_build_object(
+                    'kind', 'parameter', 'param', param_key,
+                    'message', 'Укажите параметр «' || label || '»',
+                    'recommendation', 'Заполните обязательный параметр «' || label || '»'));
+            END IF;
+            CONTINUE;
+        END IF;
+        IF (kind IN ('number', 'integer') AND jsonb_typeof(val) <> 'number') OR
+           (kind IN ('text', 'enum') AND jsonb_typeof(val) <> 'string') OR
+           (kind = 'boolean' AND jsonb_typeof(val) <> 'boolean') THEN
+            issues := issues || jsonb_build_array(jsonb_build_object(
+                'kind', 'parameter', 'param', param_key,
+                'message', 'Неверный тип значения параметра «' || label || '»: ожидается ' || kind,
+                'recommendation', 'Укажите значение подходящего типа'));
+            CONTINUE;
+        END IF;
+        IF kind IN ('number', 'integer') THEN
+            IF kind = 'integer' AND val::NUMERIC <> trunc(val::NUMERIC) THEN
+                issues := issues || jsonb_build_array(jsonb_build_object(
+                    'kind', 'parameter', 'param', param_key,
+                    'message', 'Параметр «' || label || '» должен быть целым числом',
+                    'recommendation', 'Укажите целое значение'));
+                CONTINUE;
+            END IF;
+            IF (spec ? 'min' AND val::NUMERIC < (spec->'min')::NUMERIC) OR
+               (spec ? 'max' AND val::NUMERIC > (spec->'max')::NUMERIC) THEN
+                issues := issues || jsonb_build_array(jsonb_build_object(
+                    'kind', 'parameter', 'param', param_key,
+                    'message', 'Значение параметра «' || label || '» находится за пределами допустимого диапазона',
+                    'recommendation', 'Укажите значение в диапазоне [' || COALESCE(spec->>'min', '−∞') || '; ' || COALESCE(spec->>'max', '+∞') || ']'));
+            END IF;
+        ELSIF kind = 'enum' AND NOT (spec->'choices' @> jsonb_build_array(val)) THEN
+            issues := issues || jsonb_build_array(jsonb_build_object(
+                'kind', 'parameter', 'param', param_key,
+                'message', 'Недопустимое значение перечисления «' || label || '»',
+                'recommendation', 'Выберите значение из списка допустимых'));
+        END IF;
+    END LOOP;
+
+    FOR param_key IN SELECT key FROM jsonb_object_keys(p_components) AS t(key) LOOP
+        IF NOT EXISTS (SELECT 1 FROM configuration_slot WHERE product_id = p_product_id AND key = param_key) THEN
+            issues := issues || jsonb_build_array(jsonb_build_object(
+                'kind', 'slot', 'slot', param_key,
+                'message', 'Позиция «' || param_key || '» отсутствует в шаблоне',
+                'recommendation', 'Удалите лишнюю позицию из конфигурации'));
+        END IF;
+    END LOOP;
+
+    FOR slot IN SELECT * FROM configuration_slot WHERE product_id = p_product_id ORDER BY position_no, id LOOP
+        IF NOT (p_components ? slot.key) OR p_components->slot.key = 'null'::JSONB THEN
+            IF slot.is_required THEN
+                issues := issues || jsonb_build_array(jsonb_build_object(
+                    'kind', 'slot', 'slot', slot.key,
+                    'message', 'Выберите компонент «' || slot.label || '»',
+                    'recommendation', 'Подберите компонент из библиотеки для позиции «' || slot.label || '»'));
+            END IF;
+            CONTINUE;
+        END IF;
+        IF jsonb_typeof(p_components->slot.key) <> 'number'
+           OR (p_components->>slot.key)::NUMERIC <> trunc((p_components->>slot.key)::NUMERIC) THEN
+            issues := issues || jsonb_build_array(jsonb_build_object(
+                'kind', 'component', 'slot', slot.key,
+                'message', 'Некорректный идентификатор компонента в позиции «' || slot.label || '»',
+                'recommendation', 'Выберите компонент из библиотеки'));
+            CONTINUE;
+        END IF;
+        comp_id := (p_components->>slot.key)::INTEGER;
+        SELECT * INTO prod FROM product WHERE id = comp_id;
+        IF NOT FOUND THEN
+            issues := issues || jsonb_build_array(jsonb_build_object(
+                'kind', 'component', 'slot', slot.key,
+                'message', 'Компонент с id=' || comp_id || ' не найден в библиотеке',
+                'recommendation', 'Выберите существующий компонент'));
+            CONTINUE;
+        END IF;
+        IF NOT class_in_subtree(prod.classifier_node_id, slot.classifier_node_id) THEN
+            issues := issues || jsonb_build_array(jsonb_build_object(
+                'kind', 'component', 'slot', slot.key,
+                'message', 'Компонент «' || prod.name || '» не относится к классу позиции «' || slot.label || '»',
+                'recommendation', 'Выберите компонент класса «' || (SELECT name FROM classifier_node WHERE id = slot.classifier_node_id) || '» или его подкласса'));
+            CONTINUE;
+        END IF;
+        missing := component_missing_required_params(comp_id);
+        IF missing <> ARRAY[]::TEXT[] THEN
+            issues := issues || jsonb_build_array(jsonb_build_object(
+                'kind', 'component', 'slot', slot.key,
+                'message', 'У компонента «' || prod.name || '» не заполнены обязательные параметры: ' || array_to_string(missing, ', '),
+                'recommendation', 'Заполните параметры компонента в справочнике или выберите другой компонент'));
+            CONTINUE;
+        END IF;
+        valid_components := valid_components || jsonb_build_object(slot.key, comp_id);
+    END LOOP;
+
+    context := configuration_context(p_product_id, valid_components);
+
+    FOR rule IN SELECT id, name, description, expression FROM configuration_rule WHERE product_id = p_product_id ORDER BY id LOOP
+        involved := '[]'::JSONB;
+        BEGIN
+            result := eval_configuration_expression(rule.expression, p_parameters, p_product_id, '{}'::JSONB, 1, context);
+            IF jsonb_typeof(result) IS DISTINCT FROM 'boolean' THEN
+                issues := issues || jsonb_build_array(jsonb_build_object(
+                    'kind', 'rule', 'rule', rule.name,
+                    'message', 'Ограничение «' || rule.name || '» должно возвращать логическое значение',
+                    'recommendation', 'Исправьте выражение ограничения'));
+                CONTINUE;
+            END IF;
+            IF result = 'true'::JSONB THEN CONTINUE; END IF;
+        EXCEPTION WHEN raise_exception OR data_exception THEN
+            issues := issues || jsonb_build_array(jsonb_build_object(
+                'kind', 'rule', 'rule', rule.name,
+                'message', 'Ошибка в ограничении «' || rule.name || '»: ' || SQLERRM,
+                'recommendation', 'Проверьте заполнение параметров и выбор компонентов'));
+            CONTINUE;
+        END;
+        FOR k IN SELECT DISTINCT unnest(configuration_expression_slots(rule.expression)) LOOP
+            involved := involved || jsonb_build_array(jsonb_build_object(
+                'key', k,
+                'label', (SELECT cs.label FROM configuration_slot cs WHERE cs.product_id = p_product_id AND cs.key = k),
+                'component_id', (context->k->>'component_id')::INTEGER,
+                'component_name', context->k->>'component_name'));
+        END LOOP;
+        rec := CASE WHEN btrim(rule.description) <> '' THEN rule.description
+                    ELSE 'Измените компоненты или значения параметров так, чтобы ограничение выполнялось' END;
+        issues := issues || jsonb_build_array(jsonb_build_object(
+            'kind', 'rule', 'rule', rule.name,
+            'message', 'Нарушено ограничение «' || rule.name || '»',
+            'slots', involved,
+            'recommendation', rec));
+    END LOOP;
+
+    RETURN jsonb_build_object('valid', jsonb_array_length(issues) = 0, 'issues', issues);
+END;
+$$;
+
+-- Проверка с компонентами: бросает первое нарушение (совместимо с прежним поведением)
+CREATE OR REPLACE FUNCTION check_constraints(p_product_id INTEGER, p_parameters JSONB, p_components JSONB)
+RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    report JSONB;
+BEGIN
+    report := check_configuration_report(p_product_id, p_parameters, p_components);
+    IF (report->>'valid')::BOOLEAN IS NOT TRUE THEN
+        RAISE EXCEPTION '%', report->'issues'->0->>'message';
+    END IF;
+    RETURN TRUE;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION check_constraints(p_product_id INTEGER, p_parameters JSONB)
+RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN check_constraints(p_product_id, p_parameters, '{}'::JSONB);
+END;
+$$;
+
+-- =====================================================
+-- 16.5. Вариант исполнения с компонентами
+-- =====================================================
+CREATE OR REPLACE FUNCTION create_variant(p_product_id INTEGER, p_parameters JSONB, p_components JSONB)
+RETURNS INTEGER LANGUAGE plpgsql AS $$
+DECLARE
+    variant INTEGER;
+    expected JSONB;
+    components JSONB;
+BEGIN
+    PERFORM 1 FROM configuration_template WHERE product_id = p_product_id FOR NO KEY UPDATE;
+    -- null в опциональной позиции означает «не выбрано»: убираем такие ключи
+    components := COALESCE(
+        (SELECT jsonb_object_agg(key, value) FROM jsonb_each(p_components) WHERE value <> 'null'::JSONB),
+        '{}'::JSONB);
+    PERFORM check_constraints(p_product_id, p_parameters, components);
+    expected := CASE WHEN components = '{}'::JSONB THEN NULL ELSE components END;
+    SELECT v.id INTO variant FROM configuration_variant v
+    WHERE v.product_id = p_product_id AND v.parameters = p_parameters
+      AND (SELECT jsonb_object_agg(s.key, vc.component_id)
+           FROM configuration_variant_component vc JOIN configuration_slot s ON s.id = vc.slot_id
+           WHERE vc.variant_id = v.id) IS NOT DISTINCT FROM expected
+    ORDER BY v.id LIMIT 1;
+    IF variant IS NULL THEN
+        INSERT INTO configuration_variant(product_id, parameters) VALUES (p_product_id, p_parameters)
+        RETURNING id INTO variant;
+        INSERT INTO configuration_variant_component(variant_id, slot_id, component_id)
+        SELECT variant, s.id, (components->>s.key)::INTEGER
+        FROM configuration_slot s WHERE s.product_id = p_product_id AND components ? s.key;
+    END IF;
+    RETURN variant;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION create_variant(p_product_id INTEGER, p_parameters JSONB)
+RETURNS INTEGER LANGUAGE plpgsql AS $$
+BEGIN
+    RETURN create_variant(p_product_id, p_parameters, '{}'::JSONB);
+END;
+$$;
+
+-- =====================================================
+-- 16.6. Итоговые документы варианта: спецификация и ведомость материалов
+-- =====================================================
+CREATE OR REPLACE FUNCTION variant_bom(p_variant_id INTEGER)
+RETURNS TABLE (
+    lvl INTEGER, slot_key TEXT, slot_label TEXT, component_id INTEGER,
+    designation VARCHAR, name TEXT, product_type_code VARCHAR,
+    quantity NUMERIC, unit TEXT, path INTEGER[]
+) LANGUAGE sql STABLE AS $$
+    WITH rows AS (
+        SELECT 0 AS lvl, NULL::TEXT AS slot_key, NULL::TEXT AS slot_label, p.id AS component_id,
+               p.designation, p.name, p.product_type_code, 1::NUMERIC AS quantity, u.symbol AS unit,
+               ARRAY[p.id] AS path, 0 AS slot_pos
+        FROM configuration_variant v
+        JOIN product p ON p.id = v.product_id
+        LEFT JOIN unit u ON u.id = p.unit_id
+        WHERE v.id = p_variant_id
+        UNION ALL
+        SELECT 1, s.key, s.label, c.id, c.designation, c.name, c.product_type_code,
+               trim_scale(s.quantity), cu.symbol, ARRAY[v.product_id, c.id], s.position_no
+        FROM configuration_variant v
+        JOIN configuration_variant_component vc ON vc.variant_id = v.id
+        JOIN configuration_slot s ON s.id = vc.slot_id
+        JOIN product c ON c.id = vc.component_id
+        LEFT JOIN unit cu ON cu.id = c.unit_id
+        WHERE v.id = p_variant_id
+        UNION ALL
+        SELECT f.lvl + 1, s.key, s.label, f.component_id, f.designation, f.name, f.product_type_code,
+               trim_scale(s.quantity * f.total_quantity), f.total_unit, ARRAY[v.product_id] || f.path, s.position_no
+        FROM configuration_variant v
+        JOIN configuration_variant_component vc ON vc.variant_id = v.id
+        JOIN configuration_slot s ON s.id = vc.slot_id
+        CROSS JOIN LATERAL find_bom(vc.component_id) f
+        WHERE v.id = p_variant_id
+    )
+    SELECT lvl, slot_key, slot_label, component_id, designation, name, product_type_code, quantity, unit, path
+    FROM rows ORDER BY slot_pos, path;
+$$;
+
+CREATE OR REPLACE FUNCTION variant_materials(p_variant_id INTEGER, p_q DOUBLE PRECISION DEFAULT 1)
+RETURNS TABLE (
+    component_id INTEGER, designation VARCHAR, name TEXT,
+    classifier_node_id INTEGER, class_name TEXT, product_type_code VARCHAR,
+    total_quantity NUMERIC, unit TEXT, total_cost NUMERIC
+) LANGUAGE sql STABLE AS $$
+    WITH leaf AS (
+        SELECT c.id AS component_id, c.designation, c.name, c.classifier_node_id, c.product_type_code,
+               s.quantity * p_q::NUMERIC AS qty, cu.symbol AS unit, c.price
+        FROM configuration_variant_component vc
+        JOIN configuration_slot s ON s.id = vc.slot_id
+        JOIN product c ON c.id = vc.component_id
+        LEFT JOIN unit cu ON cu.id = c.unit_id
+        WHERE vc.variant_id = p_variant_id AND NOT EXISTS (SELECT 1 FROM bom_effective(c.id))
+        UNION ALL
+        SELECT r.component_id, r.designation, r.name, r.classifier_node_id, r.product_type_code,
+               r.total_quantity, r.unit, c.price
+        FROM configuration_variant_component vc
+        JOIN configuration_slot s ON s.id = vc.slot_id
+        CROSS JOIN LATERAL calc_bom(vc.component_id, s.quantity * p_q) r
+        JOIN product c ON c.id = r.component_id
+        WHERE vc.variant_id = p_variant_id
+    )
+    SELECT l.component_id, l.designation, l.name, l.classifier_node_id, cn.name, l.product_type_code,
+           trim_scale(SUM(l.qty)), l.unit, ROUND(SUM(l.qty * l.price), 2)
+    FROM leaf l JOIN classifier_node cn ON cn.id = l.classifier_node_id
+    GROUP BY l.component_id, l.designation, l.name, l.classifier_node_id, cn.name, l.product_type_code, l.unit
+    ORDER BY cn.name, l.name;
+$$;
+
+-- =====================================================
+-- 16.7. Правила по умолчанию (библиотека базовых правил совместимости)
+-- =====================================================
+CREATE TABLE IF NOT EXISTS configuration_default_rule (
+    id SERIAL PRIMARY KEY,
+    name TEXT NOT NULL CHECK (btrim(name) <> ''),
+    expression JSONB NOT NULL CHECK (jsonb_typeof(expression) = 'object'),
+    description TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS configuration_default_rule_name_ci_idx ON configuration_default_rule(lower(name));
+
+-- =====================================================
+-- 16.8. Шаблон параметров: обязательность и группы
+-- =====================================================
+CREATE OR REPLACE FUNCTION check_configuration_template()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    spec JSONB;
+    param_key TEXT;
+    kind TEXT;
+    used_keys TEXT[] := ARRAY[]::TEXT[];
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        PERFORM 1 FROM product WHERE id = NEW.product_id FOR NO KEY UPDATE;
+        IF EXISTS (SELECT FROM customer_order_line WHERE product_id = NEW.product_id AND variant_id IS NULL) THEN
+            RAISE EXCEPTION 'Нельзя включить конфигуратор для изделия, уже включённого в заказ без варианта';
+        END IF;
+    END IF;
+    IF jsonb_typeof(NEW.parameters) IS DISTINCT FROM 'array' THEN
+        RAISE EXCEPTION 'Состав параметров должен быть массивом JSON';
+    END IF;
+    FOR spec IN SELECT value FROM jsonb_array_elements(NEW.parameters) LOOP
+        param_key := spec->>'key';
+        kind := spec->>'type';
+        IF jsonb_typeof(spec->'key') IS DISTINCT FROM 'string' OR btrim(param_key) = ''
+            OR jsonb_typeof(spec->'label') IS DISTINCT FROM 'string' OR btrim(spec->>'label') = '' THEN
+            RAISE EXCEPTION 'У каждого параметра должны быть строковый ключ и название';
+        END IF;
+        IF param_key = ANY(used_keys) THEN RAISE EXCEPTION 'Повторный ключ параметра: %', param_key; END IF;
+        used_keys := array_append(used_keys, param_key);
+        IF kind IS NULL OR kind NOT IN ('number', 'integer', 'text', 'enum', 'boolean') THEN
+            RAISE EXCEPTION 'Неизвестный тип параметра «%»', param_key;
+        END IF;
+        IF spec ? 'required' AND jsonb_typeof(spec->'required') <> 'boolean' THEN
+            RAISE EXCEPTION 'Признак обязательности параметра «%» должен быть логическим', param_key;
+        END IF;
+        IF spec ? 'group' AND (jsonb_typeof(spec->'group') <> 'string' OR btrim(spec->>'group') = '') THEN
+            RAISE EXCEPTION 'Группа параметра «%» должна быть непустой строкой', param_key;
+        END IF;
+        IF (spec ? 'min' AND jsonb_typeof(spec->'min') <> 'number') OR
+           (spec ? 'max' AND jsonb_typeof(spec->'max') <> 'number') OR
+           (spec ?| ARRAY['min', 'max'] AND kind NOT IN ('number', 'integer')) THEN
+            RAISE EXCEPTION 'Границы параметра «%» допустимы только для числового типа и должны быть числами', param_key;
+        END IF;
+        IF (spec->'min')::NUMERIC > (spec->'max')::NUMERIC THEN
+            RAISE EXCEPTION 'Нижняя граница параметра «%» больше верхней', param_key;
+        END IF;
+        IF kind = 'enum' THEN
+            IF jsonb_typeof(spec->'choices') IS DISTINCT FROM 'array' THEN
+                RAISE EXCEPTION 'Для параметра «%» требуется список вариантов', param_key;
+            END IF;
+            IF jsonb_array_length(spec->'choices') = 0 OR EXISTS (
+                SELECT FROM jsonb_array_elements(spec->'choices') AS e(value)
+                WHERE jsonb_typeof(value) <> 'string' OR btrim(value #>> '{}') = ''
+            ) THEN
+                RAISE EXCEPTION 'Список вариантов параметра «%» должен содержать непустые строки', param_key;
+            END IF;
+        END IF;
+    END LOOP;
+    RETURN NEW;
+END;
+$$;
+
+-- =====================================================
+-- 16.9. Демо: конструктор горного велосипеда
+-- =====================================================
+INSERT INTO classifier_node (id, parent_id, name, unit, sort_order) VALUES
+(100, NULL, 'Велосипед', 'шт', 20),
+(101, 100, 'Горный', 'шт', 1),
+(102, 100, 'Городской', 'шт', 2),
+(110, NULL, 'Компоненты велосипеда', NULL, 21),
+(111, 110, 'Рама', 'шт', 1),
+(112, 110, 'Колесо', 'шт', 2),
+(113, 110, 'Вилка', 'шт', 3),
+(114, 110, 'Трансмиссия', 'шт', 4),
+(115, 111, 'Рама карбоновая', 'шт', 1),
+(116, 111, 'Рама алюминиевая', 'шт', 2)
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO enum_definition (id, classifier_node_id, description) VALUES
+(100, 111, 'Материал рамы')
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO enum_value (id, enum_definition_id, value_str, sort_order) VALUES
+(100, 100, 'Карбон', 1),
+(101, 100, 'Алюминий', 2),
+(102, 100, 'Сталь', 3)
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO parameter_definition (id, classifier_node_id, name, unit_id, value_type, sort_order, is_required, param_group, overrides_id) VALUES
+(100, 110, 'Вес', 2, 'real', 1, TRUE, 'Массогабаритные характеристики', NULL),
+(101, 111, 'Материал', NULL, 'enum', 2, TRUE, 'Материал', NULL),
+(102, 111, 'Допустимая нагрузка', 2, 'real', 3, TRUE, 'Нагрузочные характеристики', NULL),
+(103, 112, 'Диаметр', 3, 'real', 2, TRUE, 'Геометрические размеры', NULL),
+(104, 113, 'Посадочный диаметр', 3, 'real', 2, TRUE, 'Геометрические размеры', NULL),
+(105, 113, 'Допустимая нагрузка', 2, 'real', 3, FALSE, 'Нагрузочные характеристики', NULL),
+(106, 115, 'Вес', 2, 'real', 1, TRUE, 'Массогабаритные характеристики', 100),
+(107, 115, 'Материал', NULL, 'enum', 2, TRUE, 'Материал', 101)
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO parameter_numeric_constraint (parameter_definition_id, min_value, max_value) VALUES
+(100, 0.1, 50),
+(102, 50, 250),
+(103, 400, 750),
+(104, 400, 750),
+(105, 50, 250),
+(106, 0.5, 1.5)
+ON CONFLICT (parameter_definition_id) DO NOTHING;
+
+INSERT INTO parameter_enum_allowed (parameter_definition_id, enum_value_id) VALUES
+(107, 100)
+ON CONFLICT DO NOTHING;
+
+INSERT INTO product (id, classifier_node_id, name, price, supplier, weight_gram, designation, product_type_code, unit_id) VALUES
+(200, 115, 'Рама карбоновая XC-2024', 12000, 'ООО «Веломир»', 1200, 'ВЛ-Р.001', 'purchased', 12),
+(201, 116, 'Рама алюминиевая Trail-2024', 6000, 'ООО «Веломир»', 1900, 'ВЛ-Р.002', 'purchased', 12),
+(202, 112, 'Колесо 27.5" Trail', 3500, 'ООО «Веломир»', 1900, 'ВЛ-К.001', 'purchased', 12),
+(203, 112, 'Колесо 29" XC', 3800, 'ООО «Веломир»', 2100, 'ВЛ-К.002', 'purchased', 12),
+(204, 113, 'Вилка 27.5" Trail', 5000, 'ООО «Веломир»', 1600, 'ВЛ-В.001', 'purchased', 12),
+(205, 113, 'Вилка 29" XC', 5500, 'ООО «Веломир»', 1700, 'ВЛ-В.002', 'purchased', 12),
+(206, 114, 'Трансмиссия Shimano Deore', 8000, 'ООО «Веломир»', 2500, 'ВЛ-Т.001', 'purchased', 12),
+(210, 101, 'Горный велосипед Про', 0, 'Собственное производство', 0, 'ВЛ-08.001', 'assembly', 12)
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO product_parameter_value (product_id, parameter_definition_id, value_real, value_enum_id)
+SELECT v.product_id, v.param_id, v.value_real, v.value_enum
+FROM (VALUES
+    (200, 106, 1.2, NULL),
+    (200, 107, NULL, 100),
+    (200, 102, 120, NULL),
+    (201, 100, 1.9, NULL),
+    (201, 101, NULL, 101),
+    (201, 102, 130, NULL),
+    (202, 100, 1.9, NULL),
+    (202, 103, 584, NULL),
+    (203, 100, 2.1, NULL),
+    (203, 103, 622, NULL),
+    (204, 100, 1.6, NULL),
+    (204, 104, 584, NULL),
+    (204, 105, 110, NULL),
+    (205, 100, 1.7, NULL),
+    (205, 104, 622, NULL),
+    (206, 100, 2.5, NULL)
+) v(product_id, param_id, value_real, value_enum)
+ON CONFLICT (product_id, parameter_definition_id) DO NOTHING;
+
+INSERT INTO configuration_template (product_id, parameters) VALUES
+(210, '[
+    {"key": "load_max", "label": "Допустимая нагрузка велосипеда, кг", "type": "number", "min": 50, "max": 200, "required": true, "group": "Нагрузочные характеристики"},
+    {"key": "color", "label": "Цвет рамы", "type": "enum", "choices": ["Чёрный", "Красный", "Синий"], "required": false, "group": "Оформление"}
+]'::JSONB)
+ON CONFLICT (product_id) DO NOTHING;
+
+INSERT INTO configuration_slot (product_id, key, label, classifier_node_id, is_required, quantity, position_no) VALUES
+(210, 'frame', 'Рама', 111, TRUE, 1, 1),
+(210, 'wheels', 'Колёса', 112, TRUE, 2, 2),
+(210, 'fork', 'Вилка', 113, TRUE, 1, 3),
+(210, 'transmission', 'Трансмиссия', 114, FALSE, 1, 4)
+ON CONFLICT (product_id, key) DO NOTHING;
+
+INSERT INTO configuration_rule (product_id, name, expression, description)
+SELECT 210, v.name, v.expression::JSONB, v.description
+FROM (VALUES
+    ('Совместимость колеса и вилки',
+     '{"op":"eq","args":[{"slot_param":{"slot":"wheels","param_id":103}},{"slot_param":{"slot":"fork","param_id":104}}]}',
+     'Подберите колёса и вилку одного посадочного диаметра'),
+    ('Доля веса рамы',
+     '{"op":"lt","args":[{"slot_param":{"slot":"frame","param_id":100}},{"op":"mul","args":[{"const":0.5},{"total_weight":{}}]}]}',
+     'Облегчите раму или добавьте более тяжёлые компоненты'),
+    ('Материал рамы',
+     '{"op":"in","args":[{"slot_param":{"slot":"frame","param_id":101}},{"const":["Карбон","Алюминий"]}]}',
+     'Допустимы только карбоновые и алюминиевые рамы'),
+    ('Нагрузка рамы',
+     '{"op":"gte","args":[{"slot_param":{"slot":"frame","param_id":102}},{"param":"load_max"}]}',
+     'Выберите раму с большей допустимой нагрузкой или снизьте требуемую нагрузку велосипеда')
+) v(name, expression, description)
+WHERE NOT EXISTS (SELECT 1 FROM configuration_rule r WHERE r.product_id = 210 AND lower(r.name) = lower(v.name));
+
+INSERT INTO configuration_default_rule (name, expression, description) VALUES
+('Совместимость колеса и вилки',
+ '{"op":"eq","args":[{"slot_param":{"slot":"wheels","param_id":103}},{"slot_param":{"slot":"fork","param_id":104}}]}'::JSONB,
+ 'Подберите колёса и вилку одного посадочного диаметра'),
+('Материал рамы',
+ '{"op":"in","args":[{"slot_param":{"slot":"frame","param_id":101}},{"const":["Карбон","Алюминий"]}]}'::JSONB,
+ 'Допустимы только карбоновые и алюминиевые рамы')
+ON CONFLICT (lower(name)) DO NOTHING;
+
+SELECT sync_id_sequences();
+-- CONFIGURATION_V16_END
+
 -- Отметка для bootstrap: все объекты и начальные данные уже загружены.
 CREATE TABLE schema_version (
     version INTEGER NOT NULL
 );
 
-INSERT INTO schema_version (version) VALUES (15);
+INSERT INTO schema_version (version) VALUES (16);

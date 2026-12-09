@@ -1,13 +1,30 @@
-var configState = { products: [], template: [], rules: [], functions: [], variants: [], hasTemplate: false, orderId: null, variantId: null, values: {}, orderVariantsReady: true };
+var configState = { products: [], template: [], rules: [], functions: [], variants: [], hasTemplate: false, orderId: null, variantId: null, values: {}, orderVariantsReady: true,
+    slots: [], nodes: [], components: {}, slotCandidates: {}, defaultRules: [], checkReport: null, docsVariantId: null };
+
+// Тип значения параметра компонента (справочник) -> тип узла выражения
+var _SLOT_PARAM_TYPE_MAP = { int: 'number', real: 'number', str: 'text', enum: 'text' };
+
+function configSlotByKey(key) {
+    return configState.slots.find(function (slot) { return slot.key === key; });
+}
+
+function configClassOptions(selectedId) {
+    return '<option value="">— Класс —</option>' + configState.nodes.map(function (n) {
+        return '<option value="' + n.id + '"' + (String(selectedId) === String(n.id) ? ' selected' : '') + '>' +
+            new Array(n.level + 1).join('&nbsp;&nbsp;&nbsp;') + escapeHtml(n.name) + '</option>';
+    }).join('');
+}
 
 tabLoaders.configurator = function () {
-    Promise.all([apiRequest('/api/products/'), apiRequest('/api/orders/'), apiRequest('/api/orders/next-number/')]).then(function (results) {
+    Promise.all([apiRequest('/api/products/'), apiRequest('/api/orders/'), apiRequest('/api/orders/next-number/'), apiRequest('/api/tree/')]).then(function (results) {
         configState.products = results[0];
+        configState.nodes = results[3];
         fillConfigProductSelects();
         renderOrders(results[1]);
         document.getElementById('orderNumber').value = results[2].number;
         setOrderDueDateDefaults();
         loadConfigTemplates();
+        loadDefaultRules();
     }).catch(function (error) { showMessage(error.message, 'error'); });
 };
 
@@ -131,7 +148,7 @@ function renderConfigParameters(values) {
         }
         return '<div class="form-row"><label for="' + id + '">' + escapeHtml(String(p.label) + configRangeHint(p)) + '</label>' + input + '<button type="button" data-edit-param="' + i + '">Изменить</button><button type="button" class="danger" data-remove-param="' + i + '">Удалить</button></div>';
     }).join('');
-    box.querySelectorAll('[data-param]').forEach(function (input) { input.addEventListener('change', function () { configState.values[input.dataset.param] = parseConfigValue(input); }); });
+    box.querySelectorAll('[data-param]').forEach(function (input) { input.addEventListener('change', function () { configState.values[input.dataset.param] = parseConfigValue(input); runConfigCheck(); }); });
 }
 
 function parseConfigValue(input) {
@@ -162,6 +179,7 @@ function renderConfigRules() {
             ? describeConfigExpression(r.expression)
             : complexExpressionDescription(r.expression);
         return '<li><strong>' + displayName + ':</strong> ' + escapeHtml(description) +
+            (r.description ? ' <span class="muted">— ' + escapeHtml(r.description) + '</span>' : '') +
             ' <button type="button" data-edit-rule="' + r.id + '"' +
             (isConfigRuleEditable(r.expression) ? '' : ' disabled title="Это правило нельзя изменить в ручном конструкторе"') + '>Изменить</button>' +
             ' <button type="button" class="danger" data-delete-rule="' + r.id + '">Удалить</button></li>';
@@ -369,6 +387,10 @@ function configComplexRoot(isFunction) {
 function expressionToComplexNode(expression) {
     if (!expression || typeof expression !== 'object') return newComplexNode();
     if (Object.prototype.hasOwnProperty.call(expression, 'param')) return { type: 'param', key: expression.param };
+    if (Object.prototype.hasOwnProperty.call(expression, 'slot_param')) {
+        return { type: 'slot_param', slot: expression.slot_param.slot, paramId: Number(expression.slot_param.param_id) };
+    }
+    if (Object.prototype.hasOwnProperty.call(expression, 'total_weight')) return { type: 'total_weight' };
     if (Object.prototype.hasOwnProperty.call(expression, 'arg')) return { type: 'arg', key: expression.arg };
     if (Object.prototype.hasOwnProperty.call(expression, 'const')) {
         var value = expression.const;
@@ -392,8 +414,9 @@ function getComplexNode(root, path) {
 }
 
 function complexTypeOptions(isFunctionBody, selectedType) {
-    var labels = { param: 'Параметр', const: 'Константа', op: 'Операция', call: 'Вызов функции', arg: 'Формальный аргумент' };
-    return (isFunctionBody ? ['arg', 'const', 'op', 'call'] : ['param', 'const', 'op', 'call']).map(function (type) {
+    var labels = { param: 'Параметр', const: 'Константа', op: 'Операция', call: 'Вызов функции', arg: 'Формальный аргумент',
+        slot_param: 'Параметр компонента', total_weight: 'Вес сборки' };
+    return (isFunctionBody ? ['arg', 'const', 'op', 'call'] : ['param', 'slot_param', 'total_weight', 'const', 'op', 'call']).map(function (type) {
         return '<option value="' + type + '"' + (type === selectedType ? ' selected' : '') + '>' + labels[type] + '</option>';
     }).join('');
 }
@@ -412,6 +435,20 @@ function renderComplexNode(node, path, isFunctionBody) {
             configFunctionArguments.map(function (argument) {
                 return '<option value="' + escapeHtml(argument.key) + '"' + (node.key === argument.key ? ' selected' : '') + '>' + escapeHtml(argument.label || argument.key) + '</option>';
             }).join('') + '</select>';
+    } else if (node.type === 'slot_param') {
+        controls += '<select data-cx-slot="' + path + '"><option value="">— Позиция —</option>' +
+            configState.slots.map(function (slot) {
+                return '<option value="' + escapeHtml(slot.key) + '"' + (node.slot === slot.key ? ' selected' : '') + '>' + escapeHtml(slot.label) + '</option>';
+            }).join('') + '</select>';
+        var slot = configSlotByKey(node.slot);
+        var slotParams = slot && slot.parameters ? slot.parameters : [];
+        controls += '<select data-cx-slot-param="' + path + '"><option value="">— Параметр —</option>' +
+            slotParams.map(function (p) {
+                return '<option value="' + p.param_id + '"' + (Number(node.paramId) === Number(p.param_id) ? ' selected' : '') + '>' +
+                    escapeHtml(p.name) + (p.unit_symbol ? ' (' + escapeHtml(p.unit_symbol) + ')' : '') + '</option>';
+            }).join('') + '</select>';
+    } else if (node.type === 'total_weight') {
+        controls += '<span class="muted">сумма весов выбранных компонентов, кг</span>';
     } else if (node.type === 'const') {
         controls += '<select data-cx-const-type="' + path + '">' +
             ['number', 'text', 'boolean', 'list-number', 'list-text', 'list-boolean'].map(function (type) {
@@ -494,6 +531,18 @@ function complexNodeExpression(node, isFunctionBody, depth) {
         var formal = configFunctionArguments.find(function (item) { return item.key === node.key; });
         if (!formal || !isFunctionBody) throw new Error('Выберите формальный аргумент');
         return { expression: { arg: formal.key }, resultType: _CONFIG_TYPE_MAP[formal.type] };
+    }
+    if (node.type === 'slot_param') {
+        if (isFunctionBody) throw new Error('Параметр компонента допустим только в правилах изделия');
+        var slot = configSlotByKey(node.slot);
+        if (!slot) throw new Error('Выберите позицию сборки');
+        var slotParam = (slot.parameters || []).find(function (p) { return Number(p.param_id) === Number(node.paramId); });
+        if (!slotParam) throw new Error('Выберите параметр компонента');
+        return { expression: { slot_param: { slot: slot.key, param_id: Number(slotParam.param_id) } }, resultType: _SLOT_PARAM_TYPE_MAP[slotParam.value_type] || 'text' };
+    }
+    if (node.type === 'total_weight') {
+        if (isFunctionBody) throw new Error('Вес сборки допустим только в правилах изделия');
+        return { expression: { total_weight: {} }, resultType: 'number' };
     }
     if (node.type === 'const') {
         if (node.valueType === 'number') {
@@ -585,6 +634,8 @@ function bindComplexEditor(container, isFunctionBody) {
                 var defaults = {
                     param: { type: 'param', key: '' },
                     arg: { type: 'arg', key: '' },
+                    slot_param: { type: 'slot_param', slot: '', paramId: null },
+                    total_weight: { type: 'total_weight' },
                     const: { type: 'const', valueType: 'number', value: '' },
                     op: { type: 'op', op: 'eq', children: [newComplexNode(), newComplexNode()] },
                     call: { type: 'call', functionId: null, children: [] }
@@ -609,6 +660,17 @@ function bindComplexEditor(container, isFunctionBody) {
             }
             if (target.dataset.cxParam !== undefined) getComplexNode(root, target.dataset.cxParam).key = target.value;
             if (target.dataset.cxArg !== undefined) getComplexNode(root, target.dataset.cxArg).key = target.value;
+            if (target.dataset.cxSlot !== undefined) {
+                var slotNode = getComplexNode(root, target.dataset.cxSlot);
+                slotNode.slot = target.value;
+                slotNode.paramId = null;
+                renderConfigComplexEditors();
+                return;
+            }
+            if (target.dataset.cxSlotParam !== undefined) {
+                getComplexNode(root, target.dataset.cxSlotParam).paramId = target.value ? Number(target.value) : null;
+                return;
+            }
             if (target.dataset.cxConstType !== undefined) {
                 var constant = getComplexNode(root, target.dataset.cxConstType);
                 constant.valueType = target.value;
@@ -680,6 +742,12 @@ function complexExpressionDescription(expression, formalArguments) {
         var parameter = configState.template.find(function (item) { return item.key === expression.param; });
         return parameter ? parameter.label : expression.param;
     }
+    if (Object.prototype.hasOwnProperty.call(expression, 'slot_param')) {
+        var slot = configSlotByKey(expression.slot_param.slot);
+        var slotParam = slot && (slot.parameters || []).find(function (p) { return Number(p.param_id) === Number(expression.slot_param.param_id); });
+        return (slot ? slot.label : expression.slot_param.slot) + '.' + (slotParam ? slotParam.name : expression.slot_param.param_id);
+    }
+    if (Object.prototype.hasOwnProperty.call(expression, 'total_weight')) return 'Вес сборки';
     if (Object.prototype.hasOwnProperty.call(expression, 'arg')) {
         var argument = (formalArguments || configFunctionArguments).find(function (item) { return item.key === expression.arg; });
         return argument ? argument.label : expression.arg;
@@ -707,6 +775,7 @@ function isConfigRuleEditable(expression) {
 function setConfigRuleEditMode(rule) {
     configRuleEditingId = rule ? rule.id : null;
     document.getElementById('configRuleName').value = rule ? rule.name : '';
+    document.getElementById('configRuleDescription').value = rule ? (rule.description || '') : '';
     document.getElementById('configRuleSubmit').textContent = rule ? 'Сохранить правило' : 'Добавить правило';
     document.getElementById('configRuleCancelEdit').hidden = !rule;
 
@@ -745,15 +814,26 @@ function renderConfigVariants(variants) {
             });
             return parameters.length ? parameters.join('; ') : '—';
         } },
+        { title: 'Компоненты', render: function (variant) {
+            var components = variant.components || [];
+            if (!components.length) return '<span class="muted">—</span>';
+            return components.map(function (c) { return escapeHtml(c.slot_label) + ': ' + escapeHtml(c.component_name) + ' ×' + formatNumber(c.quantity); }).join('; ');
+        } },
         { title: 'Создан', render: function (variant) { return escapeHtml(new Date(variant.created_at).toLocaleString('ru-RU')); } },
         { title: 'Действия', render: function (variant) {
-            return '<button type="button" class="danger" data-delete-variant="' + variant.id + '"' +
+            return '<button type="button" data-variant-bom="' + variant.id + '">Спецификация</button> ' +
+                '<button type="button" data-variant-materials="' + variant.id + '">Материалы</button> ' +
+                '<button type="button" class="danger" data-delete-variant="' + variant.id + '"' +
                 (variant.used_in_order ? ' disabled title="Вариант используется в заказе"' : '') + '>Удалить</button>';
         } }
     ], variants, 'Для этого изделия ещё не созданы варианты исполнения');
 }
 
 document.getElementById('configVariants').addEventListener('click', function (e) {
+    var bomBtn = e.target.closest('[data-variant-bom]');
+    if (bomBtn) { showVariantBom(Number(bomBtn.dataset.variantBom)); return; }
+    var matBtn = e.target.closest('[data-variant-materials]');
+    if (matBtn) { showVariantMaterials(Number(matBtn.dataset.variantMaterials), 1); return; }
     var button = e.target.closest('[data-delete-variant]');
     if (!button || button.disabled) return;
     var variantId = button.dataset.deleteVariant;
@@ -779,7 +859,7 @@ function loadConfigProduct(productId) {
     configState.variantId = null;
     if (configRuleEditingId !== null) setConfigRuleEditMode(null);
     if (!document.getElementById('configFunctionForm').hidden) closeConfigFunctionEditor();
-    if (!productId) { configState.template = []; configState.rules = []; configState.hasTemplate = false; configRuleTree = newConfigRuleGroup(); renderConfigParameters(); renderConfigRules(); renderConfigRuleConditions(); renderConfigVariants([]); return loadConfigurationFunctions(); }
+    if (!productId) { configState.template = []; configState.rules = []; configState.slots = []; configState.components = {}; configState.slotCandidates = {}; configState.checkReport = null; configState.hasTemplate = false; configRuleTree = newConfigRuleGroup(); renderConfigParameters(); renderConfigRules(); renderConfigRuleConditions(); renderConfigSlots(); renderConfigComponents(); renderConfigCheckReport(null); renderConfigVariants([]); document.getElementById('configVariantDocs').innerHTML = ''; return loadConfigurationFunctions(); }
     return Promise.all([
         apiRequest('/api/configuration/' + productId + '/'),
         apiRequest('/api/configuration/variants/?product_id=' + encodeURIComponent(productId))
@@ -790,12 +870,252 @@ function loadConfigProduct(productId) {
         configState.hasTemplate = data.has_template;
         configState.rules = data.rules;
         configState.functions = data.functions || [];
+        configState.slots = data.slots || [];
         configState.values = {};
+        configState.components = {};
+        configState.checkReport = null;
         configRuleTree = newConfigRuleGroup();
         renderConfigParameters(); renderConfigRules(); renderConfigFunctions(); renderConfigRuleConditions();
+        renderConfigSlots(); renderConfigComponents(); renderConfigCheckReport(null);
+        document.getElementById('configVariantDocs').innerHTML = '';
         renderConfigVariants(results[1]);
+        loadSlotCandidates().then(function () {
+            if (document.getElementById('configProductSelect').value !== String(productId)) return;
+            renderConfigComponents();
+            runConfigCheck();
+        });
     }).catch(function (error) { showMessage(error.message, 'error'); });
 }
+
+// ---------- слоты шаблона (скелетная спецификация) ----------
+
+function renderConfigSlots() {
+    var box = document.getElementById('configSlots');
+    if (!configState.slots.length) { box.innerHTML = '<p class="muted">Слотов нет. Добавьте позиции сборки, чтобы собирать изделие из компонентов.</p>'; return; }
+    box.innerHTML = configState.slots.map(function (slot, i) {
+        return '<div class="form-row config-slot-row" data-slot-index="' + i + '">' +
+            '<input data-slot-key="' + i + '" value="' + escapeHtml(slot.key || '') + '" placeholder="ключ (frame)"' + (slot.id ? ' readonly title="Ключ используется в правилах"' : '') + '>' +
+            '<input data-slot-label="' + i + '" value="' + escapeHtml(slot.label || '') + '" placeholder="Название позиции">' +
+            '<select data-slot-class="' + i + '">' + configClassOptions(slot.classifier_node_id) + '</select>' +
+            '<label class="inline-label"><input type="checkbox" data-slot-required="' + i + '"' + (slot.is_required ? ' checked' : '') + '> Обязательный</label>' +
+            '<label class="inline-label">Кол-во <input type="number" data-slot-quantity="' + i + '" min="0.000001" step="any" value="' + (slot.quantity != null ? slot.quantity : 1) + '"></label>' +
+            '<button type="button" class="danger" data-remove-slot="' + i + '">Удалить</button></div>';
+    }).join('');
+}
+
+document.getElementById('configAddSlot').addEventListener('click', function () {
+    if (!document.getElementById('configProductSelect').value) { showMessage('Сначала выберите изделие', 'error'); return; }
+    configState.slots.push({ key: '', label: '', classifier_node_id: '', is_required: true, quantity: 1 });
+    renderConfigSlots();
+});
+
+document.getElementById('configSlots').addEventListener('input', function (e) {
+    var t = e.target, i;
+    if (t.dataset.slotKey !== undefined) { i = Number(t.dataset.slotKey); configState.slots[i].key = t.value.trim(); }
+    if (t.dataset.slotLabel !== undefined) { i = Number(t.dataset.slotLabel); configState.slots[i].label = t.value; }
+    if (t.dataset.slotQuantity !== undefined) { i = Number(t.dataset.slotQuantity); configState.slots[i].quantity = t.value === '' ? 1 : Number(t.value); }
+});
+
+document.getElementById('configSlots').addEventListener('change', function (e) {
+    var t = e.target, i;
+    if (t.dataset.slotClass !== undefined) { i = Number(t.dataset.slotClass); configState.slots[i].classifier_node_id = t.value ? Number(t.value) : ''; }
+    if (t.dataset.slotRequired !== undefined) { i = Number(t.dataset.slotRequired); configState.slots[i].is_required = t.checked; }
+});
+
+document.getElementById('configSlots').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-remove-slot]');
+    if (!btn) return;
+    configState.slots.splice(Number(btn.dataset.removeSlot), 1);
+    renderConfigSlots();
+});
+
+// ---------- подбор компонентов и мгновенная проверка ----------
+
+function loadSlotCandidates() {
+    configState.slotCandidates = {};
+    var slots = configState.slots.filter(function (slot) { return slot.classifier_node_id; });
+    return Promise.all(slots.map(function (slot) {
+        return apiRequest('/api/products/for-category/' + slot.classifier_node_id + '/filter/', 'POST', { filters: [] }).then(function (products) {
+            configState.slotCandidates[slot.key] = products;
+        }).catch(function () { configState.slotCandidates[slot.key] = []; });
+    }));
+}
+
+function renderConfigComponents() {
+    var box = document.getElementById('configComponents');
+    if (!configState.slots.length) { box.innerHTML = ''; return; }
+    box.innerHTML = '<h4>Подбор компонентов</h4>' + configState.slots.map(function (slot) {
+        var candidates = configState.slotCandidates[slot.key] || [];
+        var selected = configState.components[slot.key];
+        var options = '<option value="">— Не выбрано —</option>' + candidates.map(function (p) {
+            return '<option value="' + p.id + '"' + (String(selected) === String(p.id) ? ' selected' : '') + '>' +
+                escapeHtml(p.name) + (p.designation ? ' (' + escapeHtml(p.designation) + ')' : '') + '</option>';
+        }).join('');
+        return '<div class="form-row"><label>' + escapeHtml(slot.label) +
+            (slot.is_required ? ' <span class="muted">(обязательно)</span>' : ' <span class="muted">(необязательно)</span>') +
+            ' <span class="muted">' + escapeHtml(slot.classifier_node_name || '') + ', кол-во ' + escapeHtml(String(slot.quantity)) + '</span></label>' +
+            '<select data-component-slot="' + escapeHtml(slot.key) + '">' + options + '</select></div>';
+    }).join('');
+}
+
+document.getElementById('configComponents').addEventListener('change', function (e) {
+    var key = e.target.dataset.componentSlot;
+    if (key === undefined) return;
+    configState.components[key] = e.target.value ? Number(e.target.value) : null;
+    runConfigCheck();
+});
+
+function collectConfigComponents() {
+    var result = {};
+    configState.slots.forEach(function (slot) {
+        var value = configState.components[slot.key];
+        if (value != null && value !== '') result[slot.key] = Number(value);
+    });
+    return result;
+}
+
+function runConfigCheck() {
+    var productId = Number(document.getElementById('configProductSelect').value);
+    if (!productId || !configState.hasTemplate) { renderConfigCheckReport(null); return Promise.resolve(); }
+    return apiRequest('/api/configuration/check/', 'POST', {
+        product_id: productId, parameters: collectConfigValues(), components: collectConfigComponents()
+    }).then(function (report) {
+        configState.checkReport = report;
+        renderConfigCheckReport(report);
+    }).catch(function (error) {
+        configState.checkReport = null;
+        renderConfigCheckReport(null);
+        showMessage(error.message, 'error');
+    });
+}
+
+function renderConfigCheckReport(report) {
+    var badge = document.getElementById('configCheckBadge');
+    var issuesBox = document.getElementById('configIssues');
+    if (!report) { badge.innerHTML = ''; issuesBox.innerHTML = ''; return; }
+    badge.innerHTML = report.valid
+        ? '<p class="success">Конфигурация допустима</p>'
+        : '<p class="error">Конфигурация не прошла проверку: нарушений — ' + report.issues.length + '</p>';
+    issuesBox.innerHTML = report.issues.length ? '<ul class="config-issues">' + report.issues.map(function (issue) {
+        var conflicts = (issue.slots || []).filter(function (s) { return s.component_name; }).map(function (s) {
+            return escapeHtml(s.label || s.key) + ': ' + escapeHtml(s.component_name);
+        }).join('; ');
+        return '<li><strong>' + escapeHtml(issue.message) + '</strong>' +
+            (issue.rule ? ' <span class="muted">[правило: ' + escapeHtml(issue.rule) + ']</span>' : '') +
+            (conflicts ? '<div class="muted">Конфликтуют: ' + conflicts + '</div>' : '') +
+            (issue.recommendation ? '<div class="muted">Рекомендация: ' + escapeHtml(issue.recommendation) + '</div>' : '') + '</li>';
+    }).join('') + '</ul>' : '';
+}
+
+// ---------- документы варианта: спецификация и ведомость материалов ----------
+
+function showVariantBom(variantId) {
+    configState.docsVariantId = variantId;
+    return apiRequest('/api/configuration/variants/' + variantId + '/bom/').then(function (data) {
+        var rows = data.rows.map(function (r) {
+            return { indent: new Array(r.lvl + 1).join('&nbsp;&nbsp;&nbsp;'), designation: r.designation, name: r.name,
+                slot: r.slot_label || '', type: productTypeName(r.product_type_code), quantity: r.quantity, unit: r.unit };
+        });
+        document.getElementById('configVariantDocs').innerHTML = '<h4>Спецификация сборки варианта №' + variantId + '</h4>' +
+            renderTable([
+                { title: 'Компонент', render: function (r) { return r.indent + escapeHtml(r.name) + (r.designation ? ' <span class="muted">' + escapeHtml(r.designation) + '</span>' : ''); } },
+                { title: 'Позиция', render: function (r) { return escapeHtml(r.slot); } },
+                { title: 'Тип', render: function (r) { return escapeHtml(r.type); } },
+                { title: 'Кол-во', num: true, render: function (r) { return formatNumber(r.quantity); } },
+                { title: 'ЕИ', render: function (r) { return escapeHtml(r.unit || '—'); } }
+            ], rows, 'Спецификация пуста');
+    }).catch(function (error) { showMessage(error.message, 'error'); });
+}
+
+function showVariantMaterials(variantId, quantity) {
+    configState.docsVariantId = variantId;
+    var q = quantity || 1;
+    return apiRequest('/api/configuration/variants/' + variantId + '/materials/?quantity=' + encodeURIComponent(q)).then(function (data) {
+        document.getElementById('configVariantDocs').innerHTML = '<h4>Ведомость материалов варианта №' + variantId + '</h4>' +
+            '<div class="form-row"><label>Количество изделий <input type="number" id="variantMaterialsQuantity" min="1" step="any" value="' + escapeHtml(String(data.quantity)) + '"></label>' +
+            '<button type="button" data-recalc-materials="' + variantId + '">Пересчитать</button></div>' +
+            renderTable([
+                { title: 'Ресурс', render: function (r) { return escapeHtml(r.name) + (r.designation ? ' <span class="muted">' + escapeHtml(r.designation) + '</span>' : ''); } },
+                { title: 'Класс', render: function (r) { return escapeHtml(r.class_name); } },
+                { title: 'Кол-во', num: true, render: function (r) { return formatNumber(r.total_quantity); } },
+                { title: 'ЕИ', render: function (r) { return escapeHtml(r.unit || '—'); } },
+                { title: 'Стоимость', num: true, render: function (r) { return formatNumber(r.total_cost); } }
+            ], data.rows, 'Материалов нет');
+    }).catch(function (error) { showMessage(error.message, 'error'); });
+}
+
+document.getElementById('configVariantDocs').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-recalc-materials]');
+    if (!btn) return;
+    var q = Number(document.getElementById('variantMaterialsQuantity').value);
+    if (!isFinite(q) || q <= 0) { showMessage('Количество должно быть положительным числом', 'error'); return; }
+    showVariantMaterials(Number(btn.dataset.recalcMaterials), q);
+});
+
+// ---------- правила по умолчанию ----------
+
+function loadDefaultRules() {
+    return apiRequest('/api/configuration/default-rules/').then(function (rules) {
+        configState.defaultRules = rules;
+        renderConfigDefaultRules();
+    }).catch(function (error) { showMessage(error.message, 'error'); });
+}
+
+function renderConfigDefaultRules() {
+    document.getElementById('configDefaultRules').innerHTML = renderTable([
+        { title: 'Название', render: function (r) { return escapeHtml(r.name); } },
+        { title: 'Выражение', className: 'function-text', render: function (r) { return escapeHtml(complexExpressionDescription(r.expression)); } },
+        { title: 'Рекомендация', render: function (r) { return escapeHtml(r.description || '—'); } },
+        { title: 'Действия', className: 'action-cell', render: function (r) { return '<button type="button" class="danger" data-delete-default-rule="' + r.id + '">Удалить</button>'; } }
+    ], configState.defaultRules, 'Библиотека правил по умолчанию пуста');
+}
+
+document.getElementById('configDefaultRules').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-delete-default-rule]');
+    if (!btn) return;
+    var id = Number(btn.dataset.deleteDefaultRule);
+    var rule = configState.defaultRules.find(function (r) { return r.id === id; });
+    if (!rule || !confirm('Удалить правило «' + rule.name + '» из библиотеки?')) return;
+    apiRequest('/api/configuration/default-rules/' + id + '/', 'DELETE').then(function () {
+        showMessage('Правило удалено из библиотеки');
+        loadDefaultRules();
+    }).catch(function (error) { showMessage(error.message, 'error'); });
+});
+
+document.getElementById('configApplyDefaultRules').addEventListener('click', function () {
+    var productId = Number(document.getElementById('configProductSelect').value);
+    if (!productId || !configState.hasTemplate) { showMessage('Выберите изделие с сохранённым шаблоном', 'error'); return; }
+    apiRequest('/api/configuration/default-rules/apply/', 'POST', { product_id: productId }).then(function (data) {
+        showMessage(data.created.length ? 'Применено правил: ' + data.created.length : 'Новых правил нет (уже применены или не подходят шаблону)');
+        return loadConfigProduct(productId);
+    }).catch(function (error) { showMessage(error.message, 'error'); });
+});
+
+document.getElementById('configAddDefaultRule').addEventListener('click', function () {
+    document.getElementById('configDefaultRuleForm').hidden = false;
+    document.getElementById('configDefaultRuleName').value = '';
+    document.getElementById('configDefaultRuleDescription').value = '';
+    document.getElementById('configDefaultRuleExpression').value = '';
+});
+
+document.getElementById('configCancelDefaultRule').addEventListener('click', function () {
+    document.getElementById('configDefaultRuleForm').hidden = true;
+});
+
+document.getElementById('configDefaultRuleForm').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var name = document.getElementById('configDefaultRuleName').value.trim();
+    var description = document.getElementById('configDefaultRuleDescription').value.trim();
+    var expression;
+    try { expression = JSON.parse(document.getElementById('configDefaultRuleExpression').value); }
+    catch (err) { showMessage('Выражение должно быть корректным JSON', 'error'); return; }
+    if (!name || !expression || typeof expression !== 'object') { showMessage('Укажите название и JSON-выражение', 'error'); return; }
+    apiRequest('/api/configuration/default-rules/', 'POST', { name: name, expression: expression, description: description }).then(function () {
+        showMessage('Правило добавлено в библиотеку');
+        document.getElementById('configDefaultRuleForm').hidden = true;
+        loadDefaultRules();
+    }).catch(function (error) { showMessage(error.message, 'error'); });
+});
 
 // ---------- список типовых изделий ----------
 
@@ -943,10 +1263,15 @@ document.getElementById('configSaveTemplate').addEventListener('click', function
     var productId = Number(document.getElementById('configProductSelect').value);
     if (!productId) { showMessage('Выберите изделие', 'error'); return; }
     // После сохранения изделие становится типовым сразу, без повторного выбора.
-    apiRequest('/api/configuration/template/', 'POST', { product_id: productId, parameters: configState.template }).then(function () {
+    var slots = configState.slots.map(function (slot) {
+        return { key: slot.key, label: slot.label, classifier_node_id: slot.classifier_node_id,
+            is_required: !!slot.is_required, quantity: slot.quantity != null ? slot.quantity : 1 };
+    });
+    apiRequest('/api/configuration/template/', 'POST', { product_id: productId, parameters: configState.template, slots: slots }).then(function () {
         if (Number(document.getElementById('configProductSelect').value) === productId) configState.hasTemplate = true;
-        showMessage('Шаблон параметров сохранён');
+        showMessage('Шаблон параметров и слоты сохранены');
         loadConfigTemplates();
+        return loadConfigProduct(productId);
     }).catch(function (error) { showMessage(error.message, 'error'); });
 });
 
@@ -999,7 +1324,8 @@ document.getElementById('configRuleForm').addEventListener('submit', function (e
     var expression = result.expression;
     var method = configRuleEditingId ? 'PUT' : 'POST';
     var url = configRuleEditingId ? '/api/configuration/rules/' + configRuleEditingId + '/' : '/api/configuration/rules/';
-    apiRequest(url, method, { product_id: productId, name: name, expression: expression }).then(function (rule) {
+    var description = document.getElementById('configRuleDescription').value.trim();
+    apiRequest(url, method, { product_id: productId, name: name, expression: expression, description: description }).then(function (rule) {
         if (configRuleEditingId) {
             configState.rules = configState.rules.map(function (item) { return item.id === rule.id ? rule : item; });
             showMessage('Правило изменено');
@@ -1191,11 +1517,17 @@ document.getElementById('configRules').addEventListener('click', function (e) {
 });
 document.getElementById('configValidate').addEventListener('click', function () {
     var productId = Number(document.getElementById('configProductSelect').value);
-    apiRequest('/api/configuration/check/', 'POST', { product_id: productId, parameters: collectConfigValues() }).then(function (result) { configState.variantId = null; showMessage(result.valid ? 'Конфигурация допустима' : 'Конфигурация не прошла проверку', result.valid ? 'success' : 'error'); }).catch(function (error) { configState.variantId = null; showMessage(error.message, 'error'); });
+    if (!productId) { showMessage('Выберите изделие', 'error'); return; }
+    configState.variantId = null;
+    runConfigCheck().then(function () {
+        var report = configState.checkReport;
+        if (report) showMessage(report.valid ? 'Конфигурация допустима' : 'Конфигурация не прошла проверку', report.valid ? 'success' : 'error');
+    });
 });
 document.getElementById('configCreateVariant').addEventListener('click', function () {
     var productId = Number(document.getElementById('configProductSelect').value);
-    apiRequest('/api/configuration/variants/', 'POST', { product_id: productId, parameters: collectConfigValues() }).then(function (variant) { configState.variantId = variant.id; showMessage('Вариант исполнения №' + variant.id + ' создан'); return Promise.all([loadConfigVariants(productId), loadConfigTemplates()]); }).catch(function (error) { showMessage(error.message, 'error'); });
+    if (!productId) { showMessage('Выберите изделие', 'error'); return; }
+    apiRequest('/api/configuration/variants/', 'POST', { product_id: productId, parameters: collectConfigValues(), components: collectConfigComponents() }).then(function (variant) { configState.variantId = variant.id; showMessage('Вариант исполнения №' + variant.id + ' создан'); return Promise.all([loadConfigVariants(productId), loadConfigTemplates()]); }).catch(function (error) { showMessage(error.message, 'error'); });
 });
 
 // ---------- заказы ----------
@@ -1312,6 +1644,7 @@ document.getElementById('orderAddLine').addEventListener('click', function () {
     addButton.disabled = true;
     productSelect.disabled = true;
     var parameters = Number(selected) === productId ? collectConfigValues() : null;
+    var components = Number(selected) === productId ? collectConfigComponents() : {};
     apiRequest('/api/configuration/' + productId + '/').then(function (data) {
         if (!data.has_template) return null;
         if (selectedVariantId) return { id: selectedVariantId };
@@ -1321,7 +1654,7 @@ document.getElementById('orderAddLine').addEventListener('click', function () {
             loadConfigProduct(productId);
             throw new Error('Заполните параметры типового изделия или выберите готовый вариант');
         }
-        var configuration = { product_id: productId, parameters: parameters };
+        var configuration = { product_id: productId, parameters: parameters, components: components };
         return apiRequest('/api/configuration/check/', 'POST', configuration).then(function (result) {
             if (!result.valid) throw new Error('Конфигурация не прошла проверку');
             return apiRequest('/api/configuration/variants/', 'POST', configuration);

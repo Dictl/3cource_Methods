@@ -1,3 +1,4 @@
+import re
 from decimal import Decimal
 from math import isfinite
 from core.models import (
@@ -18,6 +19,10 @@ from core.models import (
     Tooling,
 )
 from core.models import Route, RouteOperation, RouteOperationTool, RouteOperationMaterial
+from core.models import (
+    ConfigurationTemplate, ConfigurationSlot, ConfigurationVariantComponent,
+    ConfigurationDefaultRule,
+)
 from django.db import IntegrityError
 from django.db import connection, transaction, DatabaseError
 from django.db.models import Q
@@ -682,26 +687,86 @@ def update_product_attribute(attribute_id, enum_value_id):
 def get_all_parameter_definition():
     return list(ParameterDefinition.objects.all())
 
-"Получение параметров категории с учетом наследования от родителей"
+"Получение параметров категории с учетом наследования: ближайшее определение (переопределение потомка) побеждает"
 def get_class_parameters_with_inheritance(classifier_node_id):
-    all_nodes = base_output()
-    parents = search_parent_nodes(all_nodes, classifier_node_id)
-    parents = list(reversed(parents))
-    descendants = search_child_nodes(all_nodes, classifier_node_id)
-    node_ids = [p.id for p in parents] + [int(classifier_node_id)] + [n.id for n in descendants]
+    classifier_node_id = int(classifier_node_id)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT parameter_definition_id FROM v_effective_class_parameters "
+            "WHERE classifier_node_id = %s ORDER BY sort_order, name",
+            [classifier_node_id],
+        )
+        ids = [row[0] for row in cursor.fetchall()]
+    params = {p.id: p for p in ParameterDefinition.objects.filter(id__in=ids).select_related("unit")}
+    return [params[i] for i in ids if i in params]
 
-    params = (
-        ParameterDefinition.objects
-        .filter(classifier_node_id__in=node_ids)
-        .select_related("unit")
-        .order_by("sort_order", "classifier_node_id", "id")
-    )
+"Действующие параметры класса для конструктора: базовый id (корень переопределений), тип, ЕИ"
+def get_effective_class_parameters(classifier_node_id):
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT parameter_root_id(parameter_definition_id) AS param_id, name, value_type, "
+            "       (SELECT symbol FROM unit WHERE unit.id = ep.unit_id) AS unit_symbol "
+            "FROM v_effective_class_parameters ep "
+            "WHERE classifier_node_id = %s ORDER BY sort_order, name",
+            [int(classifier_node_id)],
+        )
+        columns = [c[0] for c in cursor.description]
+        return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
-    merged = {}
-    for p in params:
-        merged.setdefault(p.name, p)
-
-    return list(merged.values())
+"Замена состава слотов шаблона: удалить лишние, обновить существующие, добавить новые"
+def save_configuration_slots(product_id, slots):
+    product_id = int(product_id)
+    if not isinstance(slots, list):
+        raise ValueError("Слоты должны быть списком")
+    seen = set()
+    prepared = []
+    for position, slot in enumerate(slots):
+        if not isinstance(slot, dict):
+            raise ValueError("Некорректное описание слота")
+        key = (slot.get("key") or "").strip()
+        label = (slot.get("label") or "").strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            raise ValueError("Ключ слота должен состоять из латиницы, цифр и _ и начинаться с буквы или _")
+        if key in seen:
+            raise ValueError("Ключи слотов должны быть уникальны")
+        seen.add(key)
+        if not label:
+            raise ValueError("У каждого слота должно быть название")
+        node_id = int(slot["classifier_node_id"])
+        if not ClassifierNode.objects.filter(id=node_id).exists():
+            raise ValueError("Класс слота не найден")
+        quantity = Decimal(str(slot.get("quantity", 1)))
+        if quantity <= 0:
+            raise ValueError("Количество в слоте должно быть положительным")
+        prepared.append({
+            "key": key, "label": label, "classifier_node_id": node_id,
+            "is_required": bool(slot.get("is_required", True)),
+            "quantity": quantity, "position_no": position,
+        })
+    with transaction.atomic():
+        existing = {s.key: s for s in ConfigurationSlot.objects.filter(product_id=product_id)}
+        for key, slot in existing.items():
+            if key not in seen:
+                slot.delete()
+        for data in prepared:
+            slot = existing.get(data["key"])
+            if slot is None:
+                ConfigurationSlot.objects.create(product_id=product_id, **data)
+            else:
+                if slot.classifier_node_id != data["classifier_node_id"]:
+                    with connection.cursor() as cursor:
+                        cursor.execute(
+                            "SELECT count(*) FROM configuration_variant_component vc "
+                            "JOIN product p ON p.id = vc.component_id "
+                            "WHERE vc.slot_id = %s AND NOT class_in_subtree(p.classifier_node_id, %s)",
+                            [slot.id, data["classifier_node_id"]],
+                        )
+                        if cursor.fetchone()[0]:
+                            raise ValueError("Нельзя сменить класс слота: есть варианты с компонентами другого класса")
+                for field, value in data.items():
+                    setattr(slot, field, value)
+                slot.save()
+    return list(ConfigurationSlot.objects.filter(product_id=product_id).order_by("position_no", "id"))
 
 "Удаление unit_dimension. Нельзя удалить unit_dimension, если есть связанные unit"
 def delete_unit_dimension(unit_dimension_id):
@@ -778,7 +843,8 @@ def create_unit(dimension_id, name, symbol, to_base_factor=1, to_base_offset=0):
     return unit
 
 "Создание parameter_definition"
-def create_parameter_definition(classifier_node_id, name, unit_id, value_type, sort_order=0):
+def create_parameter_definition(classifier_node_id, name, unit_id, value_type, sort_order=0,
+                                is_required=False, param_group=None, overrides_id=None):
     classifier_node_id = int(classifier_node_id)
     name = (name or "").strip()
     value_type = (value_type or "").strip()
@@ -791,9 +857,12 @@ def create_parameter_definition(classifier_node_id, name, unit_id, value_type, s
     if not ClassifierNode.objects.filter(id=classifier_node_id).exists():
         raise ValueError("Нет такого classifier_node")
 
-    if unit_id is None:
-        raise ValueError("unit_id обязателен")
-    if not Unit.objects.filter(id=unit_id).exists():
+    if value_type in ("int", "real"):
+        if unit_id is None:
+            raise ValueError("Для числового параметра unit_id обязателен")
+        if not Unit.objects.filter(id=unit_id).exists():
+            raise ValueError("Нет такого unit")
+    elif unit_id is not None and not Unit.objects.filter(id=unit_id).exists():
         raise ValueError("Нет такого unit")
 
     if ParameterDefinition.objects.filter(
@@ -812,6 +881,9 @@ def create_parameter_definition(classifier_node_id, name, unit_id, value_type, s
         unit_id=unit_id,
         value_type=value_type,
         sort_order=sort_order,
+        is_required=bool(is_required),
+        param_group=(param_group or None),
+        overrides_id=int(overrides_id) if overrides_id else None,
     )
     pd.save(force_insert=True)
     return pd
@@ -882,7 +954,8 @@ def delete_product_parameter_value(product_parameter_value_id):
     ppv.delete()
 
 "Обновление parameter_definition(редактирование)"
-def update_parameter_definition(parameter_definition_id, name=None, unit_id=None, value_type=None, sort_order=None):
+def update_parameter_definition(parameter_definition_id, name=None, unit_id=None, value_type=None, sort_order=None,
+                                is_required=None, param_group=None, overrides_id=None):
     parameter_definition_id = int(parameter_definition_id)
 
     pd = ParameterDefinition.objects.filter(id=parameter_definition_id).first()
@@ -914,6 +987,13 @@ def update_parameter_definition(parameter_definition_id, name=None, unit_id=None
 
     if sort_order is not None:
         pd.sort_order = int(sort_order)
+
+    if is_required is not None:
+        pd.is_required = bool(is_required)
+    if param_group is not None:
+        pd.param_group = param_group.strip() or None
+    if overrides_id is not None:
+        pd.overrides_id = int(overrides_id) if overrides_id else None
 
     pd.save()
     return pd

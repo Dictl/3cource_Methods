@@ -2,6 +2,43 @@
 
 var VALUE_TYPES = { str: 'Строка', int: 'Целое', real: 'Дробное', enum: 'Перечисление' };
 
+// Дерево классов и цели переопределения для формы параметра
+var refsNodes = [];
+var refsOverrideTargets = [];
+
+function refreshParameterOverrides() {
+    var select = document.getElementById('parameterOverrides');
+    var classId = Number(document.getElementById('parameterClassSelect').value);
+    var node = refsNodes.find(function (n) { return n.id === classId; });
+    refsOverrideTargets = [];
+    select.innerHTML = '<option value="">— Не переопределяет —</option>';
+    setParameterOverrideLock(false);
+    if (!node || !node.parent_id) return;
+    apiRequest('/api/parameters/for-category/' + node.parent_id + '/').then(function (params) {
+        refsOverrideTargets = params;
+        select.innerHTML = '<option value="">— Не переопределяет —</option>' + params.map(function (p) {
+            return '<option value="' + p.id + '">' + escapeHtml(p.name) + ' (' + escapeHtml(VALUE_TYPES[p.value_type] || p.value_type) + ')</option>';
+        }).join('');
+    }).catch(function () { /* родительский класс без параметров */ });
+}
+
+function setParameterOverrideLock(locked) {
+    ['parameterName', 'parameterType', 'parameterUnitSelect'].forEach(function (id) {
+        document.getElementById(id).disabled = locked;
+    });
+}
+
+document.getElementById('parameterClassSelect').addEventListener('change', refreshParameterOverrides);
+
+document.getElementById('parameterOverrides').addEventListener('change', function () {
+    var target = refsOverrideTargets.find(function (p) { return String(p.id) === this.value; }, this);
+    if (!target) { setParameterOverrideLock(false); return; }
+    document.getElementById('parameterName').value = target.name;
+    document.getElementById('parameterType').value = target.value_type;
+    document.getElementById('parameterUnitSelect').value = target.unit_id != null ? String(target.unit_id) : '';
+    setParameterOverrideLock(true);
+});
+
 function enumValueText(v) {
     if (v.value_str) return v.value_str;
     if (v.value_int !== null) return String(v.value_int);
@@ -23,7 +60,11 @@ tabLoaders.refs = function () {
             var nodes = results[2];
             var params = results[3];
             var enums = results[4];
+            refsNodes = nodes;
             loadConfigurationFunctions();
+            refreshParameterOverrides();
+            var paramNames = {};
+            params.forEach(function (p) { paramNames[p.id] = p.name; });
 
             var classOptions = '<option value="">Класс</option>';
             nodes.forEach(function (n) {
@@ -32,7 +73,7 @@ tabLoaders.refs = function () {
             document.getElementById('parameterClassSelect').innerHTML = classOptions;
             document.getElementById('enumClassSelect').innerHTML = classOptions;
             document.getElementById('parameterUnitSelect').innerHTML =
-                units.map(function (u) { return '<option value="' + u.id + '">' + escapeHtml(u.symbol) + '</option>'; }).join('');
+                '<option value="">—</option>' + units.map(function (u) { return '<option value="' + u.id + '">' + escapeHtml(u.symbol) + '</option>'; }).join('');
             document.getElementById('unitDimensionSelect').innerHTML =
                 '<option value="">Размерность</option>' + dimensions.map(function (d) {
                     return '<option value="' + d.id + '">' + escapeHtml(d.name) + '</option>';
@@ -85,11 +126,24 @@ tabLoaders.refs = function () {
                 } },
                 { title: 'Ед. изм.', render: function (p) {
                     return '<select class="parameter-unit">'
+                        + '<option value=""' + (p.unit_id == null ? ' selected' : '') + '>—</option>'
                         + units.map(function (u) {
                             return '<option value="' + u.id + '"' + (String(p.unit_id) === String(u.id) ? ' selected' : '') + '>'
                                 + escapeHtml(u.symbol) + '</option>';
                         }).join('')
                         + '</select>';
+                } },
+                { title: 'Обяз.', render: function (p) { return '<input type="checkbox" class="parameter-required"' + (p.is_required ? ' checked' : '') + '>'; } },
+                { title: 'Группа', render: function (p) { return '<input class="parameter-group" value="' + escapeHtml(p.param_group || '') + '">'; } },
+                { title: 'Переопределяет', render: function (p) { return p.overrides_id ? escapeHtml(paramNames[p.overrides_id] || ('id ' + p.overrides_id)) : '<span class="muted">—</span>'; } },
+                { title: 'Допустимые значения', render: function (p) {
+                    if (p.value_type !== 'enum') return '<span class="muted">—</span>';
+                    var allowed = p.allowed_enum_value_ids || [];
+                    var options = (p.enum_values || []).map(function (v) {
+                        var selected = allowed.indexOf(v.id) !== -1 ? ' selected' : '';
+                        return '<option value="' + v.id + '"' + selected + '>' + escapeHtml(enumValueText(v)) + '</option>';
+                    }).join('');
+                    return '<select class="parameter-enum-allowed" multiple size="3" title="Ничего не выбрано = допустимы все значения">' + options + '</select>';
                 } },
                 { title: 'Действия', className: 'action-cell', render: function () {
                     return '<button type="button" class="parameter-save">Сохранить</button>'
@@ -138,13 +192,19 @@ openTabFromHash();
 
 document.getElementById('parameterDefinitionForm').addEventListener('submit', function (e) {
     e.preventDefault();
+    var overridesId = document.getElementById('parameterOverrides').value;
     apiRequest('/api/parameters/create/', 'POST', {
         classifier_node_id: document.getElementById('parameterClassSelect').value,
         name: document.getElementById('parameterName').value,
         value_type: document.getElementById('parameterType').value,
-        unit_id: document.getElementById('parameterUnitSelect').value
+        unit_id: document.getElementById('parameterUnitSelect').value,
+        is_required: document.getElementById('parameterRequired').checked,
+        param_group: document.getElementById('parameterGroup').value.trim() || null,
+        overrides_id: overridesId ? Number(overridesId) : null
     }).then(function () {
         showMessage('Параметр создан', 'success');
+        document.getElementById('parameterDefinitionForm').reset();
+        setParameterOverrideLock(false);
         tabLoaders.refs();
     }).catch(function (err) { showMessage(err.message, 'error'); });
 });
@@ -245,11 +305,23 @@ document.getElementById('paramsTable').addEventListener('click', function (e) {
     }
     if (!e.target.classList.contains('parameter-save')) return;
     if (!row) return;
+    var tr = e.target.closest('tr');
+    var requiredInput = tr.querySelector('.parameter-required');
+    var groupInput = tr.querySelector('.parameter-group');
+    var typeSelect = tr.querySelector('.parameter-type');
+    var allowedSelect = tr.querySelector('.parameter-enum-allowed');
     apiRequest('/api/parameters/update/', 'PUT', {
         parameter_definition_id: row.getAttribute('data-id'),
         name: row.querySelector('.parameter-name').value,
         value_type: row.querySelector('.parameter-type').value,
-        unit_id: row.querySelector('.parameter-unit').value
+        unit_id: row.querySelector('.parameter-unit').value,
+        is_required: requiredInput ? requiredInput.checked : false,
+        param_group: groupInput ? (groupInput.value.trim() || null) : null
+    }).then(function () {
+        if (typeSelect.value === 'enum' && allowedSelect) {
+            var ids = Array.prototype.slice.call(allowedSelect.selectedOptions).map(function (o) { return Number(o.value); });
+            return apiRequest('/api/parameters/' + row.getAttribute('data-id') + '/enum-allowed/', 'POST', { enum_value_ids: ids });
+        }
     }).then(function () {
         showMessage('Параметр сохранён', 'success');
         tabLoaders.refs();

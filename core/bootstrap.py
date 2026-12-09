@@ -11,8 +11,8 @@ from django.db.migrations.recorder import MigrationRecorder
 
 SCHEMA_FILE = settings.BASE_DIR / 'schema.sql'
 # Схема v5 уже содержала функции v6, а патч v6 не менял отметку версии.
-CURRENT_SCHEMA_VERSION = 15
-COMPATIBLE_SCHEMA_VERSIONS = {5, 6, 7, 8, 9, 10, 11, 12, 13, 14, CURRENT_SCHEMA_VERSION}
+CURRENT_SCHEMA_VERSION = 16
+COMPATIBLE_SCHEMA_VERSIONS = {5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, CURRENT_SCHEMA_VERSION}
 
 
 def _log(msg):
@@ -73,8 +73,12 @@ def ensure_schema():
                 if version < 14:
                     function_upgrade = schema.split('-- CONFIGURATION_V14_FUNCTIONS_BEGIN', 1)[1].split('-- CONFIGURATION_V14_FUNCTIONS_END', 1)[0]
                     cur.execute(function_upgrade)
-                global_functions_upgrade = schema.split('-- CONFIGURATION_V15_GLOBAL_FUNCTIONS_BEGIN', 1)[1].split('-- CONFIGURATION_V15_GLOBAL_FUNCTIONS_END', 1)[0]
-                cur.execute(global_functions_upgrade)
+                if version < 15:
+                    global_functions_upgrade = schema.split('-- CONFIGURATION_V15_GLOBAL_FUNCTIONS_BEGIN', 1)[1].split('-- CONFIGURATION_V15_GLOBAL_FUNCTIONS_END', 1)[0]
+                    cur.execute(global_functions_upgrade)
+                if version < 16:
+                    constructor_upgrade = schema.split('-- CONFIGURATION_V16_BEGIN', 1)[1].split('-- CONFIGURATION_V16_END', 1)[0]
+                    cur.execute(constructor_upgrade)
                 cur.execute('UPDATE schema_version SET version = %s', [CURRENT_SCHEMA_VERSION])
             return
 

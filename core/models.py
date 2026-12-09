@@ -47,6 +47,10 @@ class ParameterDefinition(models.Model):
     unit = models.ForeignKey('Unit', models.DO_NOTHING, blank=True, null=True)
     value_type = models.CharField(max_length=8)
     sort_order = models.IntegerField()
+    is_required = models.BooleanField(default=False)
+    param_group = models.TextField(blank=True, null=True)
+    overrides = models.ForeignKey('self', models.DO_NOTHING, blank=True, null=True,
+                                  db_column='overrides_id', related_name='overridden_by')
 
     class Meta:
         managed = False
@@ -286,10 +290,47 @@ class ConfigurationRule(models.Model):
     product = models.ForeignKey('Product', models.DO_NOTHING, db_column='product_id')
     name = models.TextField()
     expression = models.JSONField()
+    description = models.TextField(default='', blank=True)
 
     class Meta:
         managed = False
         db_table = 'configuration_rule'
+
+
+class ConfigurationSlot(models.Model):
+    product = models.ForeignKey(ConfigurationTemplate, models.DO_NOTHING, db_column='product_id')
+    key = models.TextField()
+    label = models.TextField()
+    classifier_node = models.ForeignKey(ClassifierNode, models.DO_NOTHING)
+    is_required = models.BooleanField(default=True)
+    quantity = models.DecimalField(max_digits=18, decimal_places=6, default=1)
+    position_no = models.IntegerField(default=0)
+
+    class Meta:
+        managed = False
+        db_table = 'configuration_slot'
+        unique_together = (('product', 'key'),)
+
+
+class ConfigurationVariantComponent(models.Model):
+    variant = models.ForeignKey('ConfigurationVariant', models.DO_NOTHING, related_name='components')
+    slot = models.ForeignKey(ConfigurationSlot, models.DO_NOTHING)
+    component = models.ForeignKey('Product', models.DO_NOTHING)
+
+    class Meta:
+        managed = False
+        db_table = 'configuration_variant_component'
+        unique_together = (('variant', 'slot'),)
+
+
+class ConfigurationDefaultRule(models.Model):
+    name = models.TextField()
+    expression = models.JSONField()
+    description = models.TextField(default='', blank=True)
+
+    class Meta:
+        managed = False
+        db_table = 'configuration_default_rule'
 
 
 class ConfigurationFunction(models.Model):
