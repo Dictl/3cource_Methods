@@ -1,4 +1,4 @@
-var configState = { products: [], template: [], rules: [], functions: [], variants: [], hasTemplate: false, orderId: null, variantId: null, values: {}, orderVariantsReady: true,
+var configState = { products: [], parameters: [], template: [], rules: [], functions: [], variants: [], hasTemplate: false, orderId: null, variantId: null, values: {}, orderVariantsReady: true,
     slots: [], nodes: [], components: {}, slotCandidates: {}, defaultRules: [], checkReport: null, docsVariantId: null };
 
 // Тип значения параметра компонента (справочник) -> тип узла выражения
@@ -16,9 +16,10 @@ function configClassOptions(selectedId) {
 }
 
 tabLoaders.configurator = function () {
-    Promise.all([apiRequest('/api/products/'), apiRequest('/api/orders/'), apiRequest('/api/orders/next-number/'), apiRequest('/api/tree/')]).then(function (results) {
+    Promise.all([apiRequest('/api/products/'), apiRequest('/api/orders/'), apiRequest('/api/orders/next-number/'), apiRequest('/api/tree/'), apiRequest('/api/parameters/')]).then(function (results) {
         configState.products = results[0];
         configState.nodes = results[3];
+        configState.parameters = results[4] || [];
         fillConfigProductSelects();
         renderOrders(results[1]);
         document.getElementById('orderNumber').value = results[2].number;
@@ -111,13 +112,31 @@ function loadOrderVariants(productId) {
 }
 
 function fillConfigProductSelects() {
-    ['configProductSelect', 'orderProductSelect'].forEach(function (id) {
-        var select = document.getElementById(id);
-        select.innerHTML = '<option value="">— Выберите изделие —</option>';
-        configState.products.forEach(function (product) {
-            select.insertAdjacentHTML('beforeend', '<option value="' + product.id + '">' + escapeHtml(product.name) + '</option>');
-        });
+    var configSelect = document.getElementById('configProductSelect');
+    var orderSelect = document.getElementById('orderProductSelect');
+    var previous = configSelect.value;
+    configSelect.innerHTML = '<option value="">— Выберите изделие —</option>';
+    orderSelect.innerHTML = '<option value="">— Выберите изделие —</option>';
+    var configurable = 0;
+    configState.products.forEach(function (product) {
+        var option = '<option value="' + product.id + '">' + escapeHtml(product.name) + '</option>';
+        orderSelect.insertAdjacentHTML('beforeend', option);
+        // Конфигуратор — для изделий, у которых может быть состав.
+        if (['part', 'assembly', 'kit', 'complex'].indexOf(product.product_type) !== -1) {
+            configurable += 1;
+            configSelect.insertAdjacentHTML('beforeend', option);
+        }
     });
+    if (previous && configSelect.querySelector('option[value="' + previous + '"]')) {
+        configSelect.value = previous;
+    }
+    var hint = document.getElementById('configProductHint');
+    if (hint) {
+        hint.textContent = configState.products.length
+            ? 'Доступны изделия с составом (детали, сборки, комплекты): ' + configurable +
+              ' из ' + configState.products.length + '. Материалы и покупные — только компоненты.'
+            : '';
+    }
 }
 
 // Подсказка о допустимом диапазоне рядом с названием параметра
@@ -133,6 +152,12 @@ function configRangeHint(p) {
 
 function renderConfigParameters(values) {
     var box = document.getElementById('configParameters');
+    if (!configState.template.length) {
+        box.innerHTML = document.getElementById('configProductSelect').value
+            ? '<p class="muted">Параметров нет. Нажмите «Добавить параметр», чтобы описать, что заполняет заказчик.</p>'
+            : '<p class="muted">Сначала выберите изделие.</p>';
+        return;
+    }
     box.innerHTML = configState.template.map(function (p, i) {
         var raw = values && values[p.key] !== undefined && values[p.key] !== null ? values[p.key] : '';
         var id = 'cfgParam_' + i;
@@ -180,6 +205,12 @@ function renderConfigRules() {
             : complexExpressionDescription(r.expression);
         return '<li><strong>' + displayName + ':</strong> ' + escapeHtml(description) +
             (r.description ? ' <span class="muted">— ' + escapeHtml(r.description) + '</span>' : '') +
+            (ruleRequirementsText(r.expression)
+                ? '<div class="muted">Требует ' + escapeHtml(ruleRequirementsText(r.expression)) + '</div>'
+                : '') +
+            (r.arguments && r.arguments.length
+                ? '<div class="muted">Аргументы: ' + escapeHtml(r.arguments.map(function (a) { return a.label; }).join(', ')) + '</div>'
+                : '') +
             ' <button type="button" data-edit-rule="' + r.id + '"' +
             (isConfigRuleEditable(r.expression) ? '' : ' disabled title="Это правило нельзя изменить в ручном конструкторе"') + '>Изменить</button>' +
             ' <button type="button" class="danger" data-delete-rule="' + r.id + '">Удалить</button></li>';
@@ -736,36 +767,121 @@ function closeConfigFunctionEditor() {
         configFunctionTree = configComplexRoot(true);
 }
 
+var CONFIG_EXPRESSION_PRECEDENCE = {
+    or: 1, and: 2, not: 3,
+    eq: 4, ne: 4, gt: 4, gte: 4, lt: 4, lte: 4, in: 4,
+    add: 5, sub: 5, mul: 6, div: 6, abs: 7
+};
+var CONFIG_EXPRESSION_SYMBOLS = {
+    eq: '=', ne: '≠', gt: '>', gte: '≥', lt: '<', lte: '≤',
+    add: '+', sub: '−', mul: '×', div: '÷'
+};
+
+function configConstantText(value) {
+    if (typeof value === 'number') return formatNumber(value);
+    if (typeof value === 'boolean') return value ? 'да' : 'нет';
+    if (Array.isArray(value)) return value.map(configConstantText).join(', ');
+    return '«' + String(value) + '»';
+}
+
 function complexExpressionDescription(expression, formalArguments) {
-    if (!expression || typeof expression !== 'object') return 'выражение';
+    return complexExpressionText(expression, formalArguments).text;
+}
+
+function configParameterName(paramId) {
+    var id = Number(paramId);
+    var found = (configState.parameters || []).find(function (p) { return Number(p.id) === id; });
+    return found ? found.name : 'параметр ' + paramId;
+}
+
+// Какие слоты и параметры должны существовать в шаблоне, чтобы правило сработало
+function expressionRequirements(expression) {
+    var slots = {}, params = {};
+    (function walk(node) {
+        if (!node || typeof node !== 'object') return;
+        if (node.slot_param && node.slot_param.slot) slots[node.slot_param.slot] = true;
+        if (typeof node.param === 'string' && node.param) params[node.param] = true;
+        (node.args || []).forEach(walk);
+    })(expression);
+    return { slots: Object.keys(slots), params: Object.keys(params) };
+}
+
+function ruleRequirementsText(expression) {
+    var req = expressionRequirements(expression);
+    var parts = [];
+    if (req.slots.length) parts.push('слоты: ' + req.slots.join(', '));
+    if (req.params.length) parts.push('параметры: ' + req.params.join(', '));
+    return parts.join('; ');
+}
+
+// Выражение в инфиксной записи с учётом приоритетов: a × b ÷ 100 ≤ 0,6
+function complexExpressionText(expression, formalArguments) {
+    if (!expression || typeof expression !== 'object') return { text: 'выражение', precedence: 8 };
     if (Object.prototype.hasOwnProperty.call(expression, 'param')) {
         var parameter = configState.template.find(function (item) { return item.key === expression.param; });
-        return parameter ? parameter.label : expression.param;
+        return { text: parameter ? parameter.label : expression.param, precedence: 8 };
     }
     if (Object.prototype.hasOwnProperty.call(expression, 'slot_param')) {
         var slot = configSlotByKey(expression.slot_param.slot);
         var slotParam = slot && (slot.parameters || []).find(function (p) { return Number(p.param_id) === Number(expression.slot_param.param_id); });
-        return (slot ? slot.label : expression.slot_param.slot) + '.' + (slotParam ? slotParam.name : expression.slot_param.param_id);
+        var slotParamName = slotParam ? slotParam.name : configParameterName(expression.slot_param.param_id);
+        var slotName = slot ? slot.label : expression.slot_param.slot;
+        return { text: slotName + '.' + slotParamName, precedence: 8 };
     }
-    if (Object.prototype.hasOwnProperty.call(expression, 'total_weight')) return 'Вес сборки';
+    if (Object.prototype.hasOwnProperty.call(expression, 'total_weight')) return { text: 'Вес сборки', precedence: 8 };
     if (Object.prototype.hasOwnProperty.call(expression, 'arg')) {
         var argument = (formalArguments || configFunctionArguments).find(function (item) { return item.key === expression.arg; });
-        return argument ? argument.label : expression.arg;
+        return { text: argument ? argument.label : expression.arg, precedence: 8 };
     }
-    if (Object.prototype.hasOwnProperty.call(expression, 'const')) return JSON.stringify(expression.const);
+    if (Object.prototype.hasOwnProperty.call(expression, 'const')) {
+        return { text: configConstantText(expression.const), precedence: 8 };
+    }
     if (Object.prototype.hasOwnProperty.call(expression, 'call')) {
         var fn = configState.functions.find(function (item) { return item.id === Number(expression.call); });
-        return (fn ? fn.name : 'Функция') + '(' + (expression.args || []).map(function (argument) {
-            return complexExpressionDescription(argument, formalArguments);
-        }).join(', ') + ')';
+        var callArgs = (expression.args || []).map(function (item) { return complexExpressionText(item, formalArguments).text; });
+        return { text: (fn ? fn.name : 'Функция') + '(' + callArgs.join(', ') + ')', precedence: 8 };
     }
-    var labels = { and: 'И', or: 'ИЛИ', not: 'НЕ', eq: '=', ne: '≠', gt: '>', gte: '≥',
-        lt: '<', lte: '≤', in: 'в', add: '+', sub: '−', mul: '×', div: '÷',
-        abs: 'модуль', min: 'минимум', max: 'максимум', if: 'если', ratio_in_range: 'отношение в диапазоне' };
-    var args = (expression.args || []).map(function (argument) {
-        return complexExpressionDescription(argument, formalArguments);
-    });
-    return (labels[expression.op] || expression.op || 'операция') + '(' + args.join(', ') + ')';
+
+    var op = expression.op;
+    var rawArgs = expression.args || [];
+    var args = rawArgs.map(function (item) { return complexExpressionText(item, formalArguments); });
+    var texts = args.map(function (item) { return item.text; });
+
+    if (op === 'and' || op === 'or') {
+        var parts = args.map(function (item, index) {
+            var nested = (rawArgs[index] || {}).op;
+            var wrap = (nested === 'and' || nested === 'or') && nested !== op;
+            return wrap ? '(' + item.text + ')' : item.text;
+        });
+        return { text: parts.join(op === 'and' ? ' И ' : ' ИЛИ '), precedence: op === 'and' ? 2 : 1 };
+    }
+    if (op === 'not') return { text: 'НЕ (' + texts[0] + ')', precedence: 3 };
+    if (op === 'abs') return { text: '|' + texts[0] + '|', precedence: 7 };
+    if (op === 'in' && args.length === 2) {
+        var left = args[0].precedence < 4 ? '(' + texts[0] + ')' : texts[0];
+        var listValue = rawArgs[1] && rawArgs[1].const;
+        var right = Array.isArray(listValue)
+            ? '{' + listValue.map(function (value) { return typeof value === 'string' ? value : configConstantText(value); }).join(', ') + '}'
+            : texts[1];
+        return { text: left + ' ∈ ' + right, precedence: 4 };
+    }
+    if (Object.prototype.hasOwnProperty.call(CONFIG_EXPRESSION_SYMBOLS, op) && args.length === 2) {
+        var precedence = CONFIG_EXPRESSION_PRECEDENCE[op];
+        var needLeft = args[0].precedence < precedence;
+        var needRight = args[1].precedence < precedence ||
+            (args[1].precedence === precedence && (op === 'sub' || op === 'div' || precedence === 4));
+        return {
+            text: (needLeft ? '(' + texts[0] + ')' : texts[0]) + ' ' + CONFIG_EXPRESSION_SYMBOLS[op] + ' ' +
+                (needRight ? '(' + texts[1] + ')' : texts[1]),
+            precedence: precedence
+        };
+    }
+    if (op === 'ratio_in_range' && args.length === 4) {
+        return { text: texts[0] + ' ÷ ' + texts[1] + ' ∈ [' + texts[2] + '; ' + texts[3] + ']', precedence: 4 };
+    }
+    var functions = { if: 'если', min: 'мин', max: 'макс' };
+    if (functions[op]) return { text: functions[op] + '(' + texts.join(', ') + ')', precedence: 8 };
+    return { text: (op || 'операция') + '(' + texts.join(', ') + ')', precedence: 8 };
 }
 
 function isConfigRuleEditable(expression) {
@@ -868,6 +984,8 @@ function loadConfigProduct(productId) {
         var data = results[0];
         configState.template = data.template || [];
         configState.hasTemplate = data.has_template;
+        var settings = document.querySelector('.config-settings');
+        if (settings && !data.has_template) settings.open = true;
         configState.rules = data.rules;
         configState.functions = data.functions || [];
         configState.slots = data.slots || [];
@@ -943,8 +1061,13 @@ function loadSlotCandidates() {
 
 function renderConfigComponents() {
     var box = document.getElementById('configComponents');
-    if (!configState.slots.length) { box.innerHTML = ''; return; }
-    box.innerHTML = '<h4>Подбор компонентов</h4>' + configState.slots.map(function (slot) {
+    if (!configState.slots.length) {
+        box.innerHTML = document.getElementById('configProductSelect').value
+            ? '<p class="muted">Позиций сборки нет: добавьте слоты в блоке «Позиции сборки (слоты)» и сохраните шаблон.</p>'
+            : '';
+        return;
+    }
+    box.innerHTML = configState.slots.map(function (slot) {
         var candidates = configState.slotCandidates[slot.key] || [];
         var selected = configState.components[slot.key];
         var options = '<option value="">— Не выбрано —</option>' + candidates.map(function (p) {
@@ -1063,8 +1186,15 @@ function loadDefaultRules() {
 
 function renderConfigDefaultRules() {
     document.getElementById('configDefaultRules').innerHTML = renderTable([
+        { title: 'Выбор', render: function (r) {
+            return '<input type="checkbox" class="default-rule-pick" data-id="' + r.id + '" checked>';
+        } },
         { title: 'Название', render: function (r) { return escapeHtml(r.name); } },
         { title: 'Выражение', className: 'function-text', render: function (r) { return escapeHtml(complexExpressionDescription(r.expression)); } },
+        { title: 'Требования', className: 'function-text', render: function (r) {
+            var text = ruleRequirementsText(r.expression);
+            return text ? escapeHtml(text) : '<span class="muted">—</span>';
+        } },
         { title: 'Рекомендация', render: function (r) { return escapeHtml(r.description || '—'); } },
         { title: 'Действия', className: 'action-cell', render: function (r) { return '<button type="button" class="danger" data-delete-default-rule="' + r.id + '">Удалить</button>'; } }
     ], configState.defaultRules, 'Библиотека правил по умолчанию пуста');
@@ -1083,19 +1213,194 @@ document.getElementById('configDefaultRules').addEventListener('click', function
 });
 
 document.getElementById('configApplyDefaultRules').addEventListener('click', function () {
-    var productId = Number(document.getElementById('configProductSelect').value);
-    if (!productId || !configState.hasTemplate) { showMessage('Выберите изделие с сохранённым шаблоном', 'error'); return; }
-    apiRequest('/api/configuration/default-rules/apply/', 'POST', { product_id: productId }).then(function (data) {
-        showMessage(data.created.length ? 'Применено правил: ' + data.created.length : 'Новых правил нет (уже применены или не подходят шаблону)');
+    var select = document.getElementById('configProductSelect');
+    var productId = Number(select.value);
+    if (!productId) { showMessage('Сначала выберите изделие в блоке «Изделие»', 'error'); return; }
+    var picked = Array.prototype.slice.call(document.querySelectorAll('#configDefaultRules .default-rule-pick:checked'))
+        .map(function (el) { return Number(el.getAttribute('data-id')); });
+    if (!picked.length) { showMessage('Отметьте хотя бы одно правило из библиотеки', 'error'); return; }
+    apiRequest('/api/configuration/default-rules/apply/', 'POST', { product_id: productId, rule_ids: picked }).then(function (data) {
+        var message = data.created.length
+            ? 'Применено правил: ' + data.created.length
+            : 'Новых правил нет (уже применены или не подходят шаблону)';
+        if (data.created_slots && data.created_slots.length) {
+            message += '. Созданы слоты: ' + data.created_slots.map(function (slot) { return slot.key + ' (' + slot.label + ')'; }).join(', ');
+        }
+        showMessage(message);
         return loadConfigProduct(productId);
     }).catch(function (error) { showMessage(error.message, 'error'); });
 });
 
+// ---------- визуальный конструктор правил по умолчанию ----------
+
+var defaultRuleRows = [];
+var defaultRuleJoin = 'and';
+
+function newDefaultOperand() {
+    return { kind: 'param', key: '', slot: '', paramId: '', constType: 'number', value: '' };
+}
+
+function newDefaultRuleRow() {
+    return { left: newDefaultOperand(), op: 'gte', right: newDefaultOperand() };
+}
+
+function defaultOperandOptions(operand, side, index) {
+    var kinds = [['param', 'Параметр изделия'], ['slot_param', 'Параметр компонента'], ['total_weight', 'Вес сборки'], ['const', 'Константа']];
+    var html = '<select data-def-row="' + index + '" data-def-side="' + side + '" data-def-field="kind">' + kinds.map(function (item) {
+        return '<option value="' + item[0] + '"' + (operand.kind === item[0] ? ' selected' : '') + '>' + item[1] + '</option>';
+    }).join('') + '</select>';
+    if (operand.kind === 'param') {
+        html += '<select data-def-row="' + index + '" data-def-side="' + side + '" data-def-field="key"><option value="">— Параметр —</option>' +
+            configState.template.map(function (parameter) {
+                return '<option value="' + escapeHtml(parameter.key) + '"' + (operand.key === parameter.key ? ' selected' : '') + '>' + escapeHtml(parameter.label) + '</option>';
+            }).join('') + '</select>';
+    } else if (operand.kind === 'slot_param') {
+        html += '<select data-def-row="' + index + '" data-def-side="' + side + '" data-def-field="slot"><option value="">— Позиция —</option>' +
+            configState.slots.map(function (slot) {
+                return '<option value="' + escapeHtml(slot.key) + '"' + (operand.slot === slot.key ? ' selected' : '') + '>' + escapeHtml(slot.label) + '</option>';
+            }).join('') + '</select>';
+        var slot = configSlotByKey(operand.slot);
+        var params = slot && slot.parameters ? slot.parameters : [];
+        html += '<select data-def-row="' + index + '" data-def-side="' + side + '" data-def-field="paramId"><option value="">— Параметр —</option>' +
+            params.map(function (parameter) {
+                return '<option value="' + parameter.param_id + '"' + (String(operand.paramId) === String(parameter.param_id) ? ' selected' : '') + '>' +
+                    escapeHtml(parameter.name) + (parameter.unit_symbol ? ' (' + escapeHtml(parameter.unit_symbol) + ')' : '') + '</option>';
+            }).join('') + '</select>';
+    } else if (operand.kind === 'total_weight') {
+        html += '<span class="muted">сумма весов выбранных компонентов, кг</span>';
+    } else {
+        html += '<select data-def-row="' + index + '" data-def-side="' + side + '" data-def-field="constType">' +
+            [['number', 'Число'], ['text', 'Текст'], ['list-number', 'Список чисел'], ['list-text', 'Список строк']].map(function (item) {
+                return '<option value="' + item[0] + '"' + (operand.constType === item[0] ? ' selected' : '') + '>' + item[1] + '</option>';
+            }).join('') + '</select>';
+        if (operand.constType === 'list-number' || operand.constType === 'list-text') {
+            html += '<textarea data-def-row="' + index + '" data-def-side="' + side + '" data-def-field="value" rows="2" placeholder="Одно значение в строке">' + escapeHtml(operand.value || '') + '</textarea>';
+        } else {
+            html += '<input data-def-row="' + index + '" data-def-side="' + side + '" data-def-field="value" type="' + (operand.constType === 'number' ? 'number' : 'text') + '"' +
+                (operand.constType === 'number' ? ' step="any"' : '') + ' value="' + escapeHtml(operand.value || '') + '" placeholder="Значение">';
+        }
+    }
+    return html;
+}
+
+function renderDefaultRuleRows() {
+    var box = document.getElementById('configDefaultConditions');
+    if (!defaultRuleRows.length) { box.innerHTML = '<p class="muted">Условий нет. Нажмите «Добавить условие».</p>'; return; }
+    var operators = [['eq', '='], ['ne', '≠'], ['gt', '>'], ['gte', '≥'], ['lt', '<'], ['lte', '≤'], ['in', '∈']];
+    box.innerHTML = defaultRuleRows.map(function (row, index) {
+        return '<div class="config-rule-condition">' +
+            defaultOperandOptions(row.left, 'left', index) +
+            '<select data-def-row="' + index + '" data-def-field="op">' + operators.map(function (item) {
+                return '<option value="' + item[0] + '"' + (row.op === item[0] ? ' selected' : '') + '>' + item[1] + '</option>';
+            }).join('') + '</select>' +
+            defaultOperandOptions(row.right, 'right', index) +
+            '<button type="button" class="danger" data-def-remove="' + index + '">Убрать</button></div>';
+    }).join('');
+}
+
+document.getElementById('configDefaultConditions').addEventListener('input', function (e) {
+    var target = e.target;
+    if (target.dataset.defRow === undefined || !target.dataset.defSide) return;
+    defaultRuleRows[Number(target.dataset.defRow)][target.dataset.defSide][target.dataset.defField] = target.value;
+});
+
+document.getElementById('configDefaultConditions').addEventListener('change', function (e) {
+    var target = e.target;
+    if (target.dataset.defRow === undefined) return;
+    var index = Number(target.dataset.defRow);
+    if (target.dataset.defField === 'op') {
+        defaultRuleRows[index].op = target.value;
+        var right = defaultRuleRows[index].right;
+        if (target.value === 'in' && !(right.kind === 'const' && right.constType.indexOf('list-') === 0)) {
+            right.kind = 'const';
+            right.constType = 'list-text';
+            right.value = '';
+        }
+        renderDefaultRuleRows();
+        return;
+    }
+    var operand = defaultRuleRows[index][target.dataset.defSide];
+    operand[target.dataset.defField] = target.value;
+    if (target.dataset.defField === 'kind') {
+        if (operand.kind === 'slot_param') { operand.slot = operand.slot || ''; operand.paramId = ''; }
+        if (operand.kind === 'const') { operand.constType = operand.constType || 'number'; }
+    }
+    if (target.dataset.defField === 'slot') operand.paramId = '';
+    renderDefaultRuleRows();
+});
+
+document.getElementById('configDefaultConditions').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-def-remove]');
+    if (!btn) return;
+    defaultRuleRows.splice(Number(btn.dataset.defRemove), 1);
+    renderDefaultRuleRows();
+});
+
+function defaultOperandExpression(operand, label) {
+    if (operand.kind === 'param') {
+        if (!operand.key) return { error: 'Выберите параметр изделия (' + label + ')' };
+        return { expression: { param: operand.key } };
+    }
+    if (operand.kind === 'slot_param') {
+        if (!operand.slot || !operand.paramId) return { error: 'Выберите позицию и параметр компонента (' + label + ')' };
+        return { expression: { slot_param: { slot: operand.slot, param_id: Number(operand.paramId) } } };
+    }
+    if (operand.kind === 'total_weight') return { expression: { total_weight: {} } };
+    if (operand.constType === 'number') {
+        var text = String(operand.value).trim();
+        var number = Number(text);
+        if (text === '' || !isFinite(number)) return { error: 'Введите число (' + label + ')' };
+        return { expression: { const: number } };
+    }
+    if (operand.constType === 'text') {
+        if (!String(operand.value).trim()) return { error: 'Введите значение (' + label + ')' };
+        return { expression: { const: String(operand.value).trim() } };
+    }
+    var items = String(operand.value).split(/\r?\n/).map(function (item) { return item.trim(); }).filter(Boolean);
+    if (!items.length) return { error: 'Введите список значений (' + label + ')' };
+    if (operand.constType === 'list-number') {
+        var numbers = items.map(Number);
+        if (numbers.some(function (item) { return !isFinite(item); })) return { error: 'В списке должны быть числа (' + label + ')' };
+        return { expression: { const: numbers } };
+    }
+    return { expression: { const: items } };
+}
+
+function buildDefaultRuleExpression() {
+    if (!defaultRuleRows.length) return { error: 'Добавьте хотя бы одно условие' };
+    var parts = [];
+    for (var i = 0; i < defaultRuleRows.length; i++) {
+        var row = defaultRuleRows[i];
+        var label = 'условие ' + (i + 1);
+        if (row.op === 'in' && !(row.right.kind === 'const' && row.right.constType.indexOf('list-') === 0)) {
+            return { error: 'Для оператора «∈» справа нужен список значений (' + label + ')' };
+        }
+        var left = defaultOperandExpression(row.left, label);
+        if (left.error) return left;
+        var right = defaultOperandExpression(row.right, label);
+        if (right.error) return right;
+        parts.push({ op: row.op, args: [left.expression, right.expression] });
+    }
+    return { expression: parts.length === 1 ? parts[0] : { op: defaultRuleJoin, args: parts } };
+}
+
 document.getElementById('configAddDefaultRule').addEventListener('click', function () {
-    document.getElementById('configDefaultRuleForm').hidden = false;
+    if (!configState.template.length) { showMessage('Сначала выберите изделие с сохранённым шаблоном параметров', 'error'); return; }
+    defaultRuleRows = [newDefaultRuleRow()];
+    defaultRuleJoin = 'and';
+    document.getElementById('configDefaultJoin').value = 'and';
     document.getElementById('configDefaultRuleName').value = '';
     document.getElementById('configDefaultRuleDescription').value = '';
-    document.getElementById('configDefaultRuleExpression').value = '';
+    document.getElementById('configDefaultRuleForm').hidden = false;
+    renderDefaultRuleRows();
+});
+
+document.getElementById('configDefaultJoin').addEventListener('change', function () { defaultRuleJoin = this.value; });
+
+document.getElementById('configDefaultAddCondition').addEventListener('click', function () {
+    if (document.getElementById('configDefaultRuleForm').hidden) return;
+    defaultRuleRows.push(newDefaultRuleRow());
+    renderDefaultRuleRows();
 });
 
 document.getElementById('configCancelDefaultRule').addEventListener('click', function () {
@@ -1106,13 +1411,13 @@ document.getElementById('configDefaultRuleForm').addEventListener('submit', func
     e.preventDefault();
     var name = document.getElementById('configDefaultRuleName').value.trim();
     var description = document.getElementById('configDefaultRuleDescription').value.trim();
-    var expression;
-    try { expression = JSON.parse(document.getElementById('configDefaultRuleExpression').value); }
-    catch (err) { showMessage('Выражение должно быть корректным JSON', 'error'); return; }
-    if (!name || !expression || typeof expression !== 'object') { showMessage('Укажите название и JSON-выражение', 'error'); return; }
-    apiRequest('/api/configuration/default-rules/', 'POST', { name: name, expression: expression, description: description }).then(function () {
+    if (!name) { showMessage('Укажите название правила', 'error'); return; }
+    var built = buildDefaultRuleExpression();
+    if (built.error) { showMessage(built.error, 'error'); return; }
+    apiRequest('/api/configuration/default-rules/', 'POST', { name: name, expression: built.expression, description: description }).then(function () {
         showMessage('Правило добавлено в библиотеку');
         document.getElementById('configDefaultRuleForm').hidden = true;
+        defaultRuleRows = [];
         loadDefaultRules();
     }).catch(function (error) { showMessage(error.message, 'error'); });
 });
@@ -1120,7 +1425,15 @@ document.getElementById('configDefaultRuleForm').addEventListener('submit', func
 // ---------- список типовых изделий ----------
 
 function loadConfigTemplates() {
-    return apiRequest('/api/configuration/templates/').then(renderConfigTemplates).catch(function (error) { showMessage(error.message, 'error'); });
+    return apiRequest('/api/configuration/templates/').then(function (templates) {
+        renderConfigTemplates(templates);
+        var select = document.getElementById('configProductSelect');
+        // Ничего не выбрано — открываем первое типовое изделие, чтобы блоки проверки и правил были готовы к работе.
+        if (select && !select.value && templates.length) {
+            select.value = String(templates[0].product_id);
+            loadConfigProduct(templates[0].product_id);
+        }
+    }).catch(function (error) { showMessage(error.message, 'error'); });
 }
 
 function renderConfigTemplates(templates) {
@@ -1142,6 +1455,8 @@ document.getElementById('configTemplates').addEventListener('click', function (e
         var select = document.getElementById('configProductSelect');
         select.value = editId;
         loadConfigProduct(Number(editId));
+        var settings = document.querySelector('.config-settings');
+        if (settings) settings.open = true;
         select.scrollIntoView({ behavior: 'smooth', block: 'center' });
         return;
     }
@@ -1247,7 +1562,7 @@ paramEl('paramForm').addEventListener('submit', function (e) {
     closeParamModal();
     renderConfigParameters(configState.values);
     renderConfigRuleConditions();
-    showMessage((editing ? 'Параметр изменён' : 'Параметр добавлен') + '. Нажмите «Сохранить шаблон параметров», чтобы записать изменения', 'success');
+    saveTemplateParameters(editing ? 'Параметр изменён и сохранён' : 'Параметр добавлен и сохранён');
 });
 
 paramEl('configParameters').addEventListener('click', function (e) {
@@ -1255,24 +1570,68 @@ paramEl('configParameters').addEventListener('click', function (e) {
     if (!e.target.matches('[data-remove-param]')) return;
     configState.template.splice(Number(e.target.dataset.removeParam), 1); renderConfigParameters(configState.values);
     renderConfigRuleConditions();
+    saveTemplateParameters('Параметр удалён');
 });
+
+// Параметры шаблона сохраняются сразу, чтобы после обновления страницы они не возвращались.
+function saveTemplateParameters(message) {
+    var productId = Number(document.getElementById('configProductSelect').value);
+    if (!productId) return;
+    apiRequest('/api/configuration/template/', 'POST', {
+        product_id: productId,
+        parameters: configState.template
+    }).then(function () {
+        configState.hasTemplate = true;
+        if (Number(document.getElementById('configProductSelect').value) === productId) {
+            showMessage(message || 'Параметры шаблона сохранены');
+        }
+        loadConfigTemplates();
+    }).catch(function (error) {
+        showMessage(error.message, 'error');
+        loadConfigProduct(productId);
+    });
+}
 
 // ---------- шаблон, правила, проверка, варианты ----------
 
-document.getElementById('configSaveTemplate').addEventListener('click', function () {
+function saveConfigurationTemplate(message, withParameters) {
     var productId = Number(document.getElementById('configProductSelect').value);
     if (!productId) { showMessage('Выберите изделие', 'error'); return; }
+    // У нового изделия шаблона ещё нет — «Сохранить слоты» создаёт его вместе с параметрами.
+    if (!withParameters && !configState.hasTemplate) {
+        withParameters = true;
+        message = message || 'Шаблон и слоты сохранены';
+    }
     // После сохранения изделие становится типовым сразу, без повторного выбора.
     var slots = configState.slots.map(function (slot) {
         return { key: slot.key, label: slot.label, classifier_node_id: slot.classifier_node_id,
             is_required: !!slot.is_required, quantity: slot.quantity != null ? slot.quantity : 1 };
     });
-    apiRequest('/api/configuration/template/', 'POST', { product_id: productId, parameters: configState.template, slots: slots }).then(function () {
-        if (Number(document.getElementById('configProductSelect').value) === productId) configState.hasTemplate = true;
-        showMessage('Шаблон параметров и слоты сохранены');
+    var payload = { product_id: productId, slots: slots };
+    if (withParameters) payload.parameters = configState.template;
+    apiRequest('/api/configuration/template/', 'POST', payload).then(function (data) {
+        configState.slots = data.slots || [];
+        renderConfigSlots();
+        if (withParameters && Number(document.getElementById('configProductSelect').value) === productId) {
+            configState.hasTemplate = true;
+        }
+        showMessage(message || 'Шаблон и слоты сохранены');
         loadConfigTemplates();
-        return loadConfigProduct(productId);
+        if (withParameters) return loadConfigProduct(productId);
+        // Сохранены только слоты: параметры, правила и введённые значения не трогаем
+        return loadSlotCandidates().then(function () {
+            renderConfigComponents();
+            runConfigCheck();
+        });
     }).catch(function (error) { showMessage(error.message, 'error'); });
+}
+
+document.getElementById('configSaveParameters').addEventListener('click', function () {
+    saveTemplateParameters('Параметры сохранены');
+});
+
+document.getElementById('configSaveSlots').addEventListener('click', function () {
+    saveConfigurationTemplate('Слоты сохранены', false);
 });
 
 document.querySelectorAll('input[name="configRuleMode"]').forEach(function (radio) {

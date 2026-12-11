@@ -1,0 +1,39 @@
+{
+  "nodes": [
+    {
+      "external_id": "IMPORT-ROOT",
+      "name": "Восточные колбасы (импорт)",
+      "unit": "шт"
+    },
+    {
+      "external_id": "IMPORT-SUDZHUK",
+      "parent_external_id": "IMPORT-ROOT",
+      "name": "Суджук (импорт)",
+      "unit": "шт"
+    }
+  ],
+  "products": [
+    {
+      "external_id": "IMPORT-P1",
+      "node_external_id": "IMPORT-SUDZHUK",
+      "name": "Суджук говяжий ГОСТ (импорт)",
+      "designation": "ИМ-С.001",
+      "price": 890,
+      "supplier": "Внешняя система",
+      "weight_gram": 400,
+      "product_type_code": "purchased",
+      "unit_id": 12
+    },
+    {
+      "external_id": "IMPORT-P2",
+      "node_external_id": "IMPORT-SUDZHUK",
+      "name": "Суджук конский (импорт)",
+      "designation": "ИМ-С.002",
+      "price": 1200,
+      "supplier": "Внешняя система",
+      "weight_gram": 350,
+      "product_type_code": "purchased",
+      "unit_id": 12
+    }
+  ]
+}

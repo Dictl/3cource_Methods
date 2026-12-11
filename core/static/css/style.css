@@ -303,6 +303,30 @@ th.num { text-align: right; }
     width: 115px;
 }
 
+.refs-table .param-range {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+}
+
+.refs-table .parameter-min,
+.refs-table .parameter-max {
+    width: 78px;
+    text-align: right;
+}
+
+.refs-table .param-range-sep {
+    color: #868e96;
+}
+
+.product-params-table .param-group-row td {
+    background: #f1f3f5;
+    color: #495057;
+    font-weight: 600;
+    text-align: left;
+}
+
 .refs-table .enum-definition-name {
     width: 180px;
 }
@@ -676,6 +700,51 @@ option.error-option { color: #b00; }
     cursor: not-allowed;
 }
 
+.configurator-tab > h3 {
+    margin-top: 26px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid #e9ecef;
+}
+
+.configurator-tab > h3:first-of-type {
+    margin-top: 8px;
+}
+
+.config-product-bar {
+    align-items: center;
+    flex-wrap: wrap;
+}
+
+#configProductHint {
+    margin: 4px 0 0;
+}
+
+.config-settings {
+    margin-top: 30px;
+    padding: 12px 16px;
+    border: 1px solid #dee2e6;
+    border-radius: 6px;
+    background: #fafbfc;
+}
+
+.config-settings > summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: #343a40;
+}
+
+.config-settings > summary:hover {
+    color: #426db3;
+}
+
+.config-settings[open] > summary {
+    margin-bottom: 10px;
+}
+
+.config-settings h4 {
+    margin-top: 20px;
+}
+
 .config-rule-form {
     display: grid;
     gap: 8px;
@@ -750,6 +819,34 @@ option.error-option { color: #b00; }
 input[readonly] {
     background: #eef3f7;
     color: #53657d;
+    cursor: default;
+}
+
+.parameter-enum-allowed {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px 6px;
+    border: 1px solid #d6e0eb;
+    border-radius: 6px;
+    background: #fff;
+    min-width: 140px;
+}
+
+.parameter-enum-allowed .enum-allowed-item {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: normal;
+    white-space: nowrap;
+}
+
+.parameter-enum-allowed-locked {
+    background: #f3f7fb;
+    color: #53657d;
+}
+
+.parameter-enum-allowed-locked .enum-allowed-item {
     cursor: default;
 }
 

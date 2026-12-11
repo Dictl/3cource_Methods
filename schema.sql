@@ -2571,6 +2571,21 @@ DECLARE
 BEGIN
     IF TG_OP = 'INSERT' THEN
         PERFORM 1 FROM product WHERE id = NEW.product_id FOR NO KEY UPDATE;
+        IF NOT EXISTS (
+            SELECT 1 FROM product p
+            JOIN product_type pt ON pt.code = p.product_type_code
+            WHERE p.id = NEW.product_id AND pt.can_have_bom
+        ) THEN
+            RAISE EXCEPTION 'Конфигуратор допустим только для изделий, у которых может быть состав (деталь, сборка, комплект, комплекс)';
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM product p
+            JOIN classifier_node cn ON cn.id = p.classifier_node_id
+            WHERE p.id = NEW.product_id
+              AND EXISTS (SELECT 1 FROM classifier_node child WHERE child.parent_id = cn.id)
+        ) THEN
+            RAISE EXCEPTION 'Конфигуратор создаётся только для терминального класса изделия';
+        END IF;
         IF EXISTS (SELECT FROM customer_order_line WHERE product_id = NEW.product_id AND variant_id IS NULL) THEN
             RAISE EXCEPTION 'Нельзя включить конфигуратор для изделия, уже включённого в заказ без варианта';
         END IF;
@@ -3996,6 +4011,21 @@ DECLARE
 BEGIN
     IF TG_OP = 'INSERT' THEN
         PERFORM 1 FROM product WHERE id = NEW.product_id FOR NO KEY UPDATE;
+        IF NOT EXISTS (
+            SELECT 1 FROM product p
+            JOIN product_type pt ON pt.code = p.product_type_code
+            WHERE p.id = NEW.product_id AND pt.can_have_bom
+        ) THEN
+            RAISE EXCEPTION 'Конфигуратор допустим только для изделий, у которых может быть состав (деталь, сборка, комплект, комплекс)';
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM product p
+            JOIN classifier_node cn ON cn.id = p.classifier_node_id
+            WHERE p.id = NEW.product_id
+              AND EXISTS (SELECT 1 FROM classifier_node child WHERE child.parent_id = cn.id)
+        ) THEN
+            RAISE EXCEPTION 'Конфигуратор создаётся только для терминального класса изделия';
+        END IF;
         IF EXISTS (SELECT FROM customer_order_line WHERE product_id = NEW.product_id AND variant_id IS NULL) THEN
             RAISE EXCEPTION 'Нельзя включить конфигуратор для изделия, уже включённого в заказ без варианта';
         END IF;
@@ -4046,135 +4076,449 @@ END;
 $$;
 
 -- =====================================================
--- 16.9. Демо: конструктор горного велосипеда
+-- 16.9. Демо: конструктор варёной колбасы на существующем справочнике
 -- =====================================================
+-- Новые классы только там, где справочнику не хватало детализации:
+-- оболочка и клипсы внутри «Оболочка и упаковка».
 INSERT INTO classifier_node (id, parent_id, name, unit, sort_order) VALUES
-(100, NULL, 'Велосипед', 'шт', 20),
-(101, 100, 'Горный', 'шт', 1),
-(102, 100, 'Городской', 'шт', 2),
-(110, NULL, 'Компоненты велосипеда', NULL, 21),
-(111, 110, 'Рама', 'шт', 1),
-(112, 110, 'Колесо', 'шт', 2),
-(113, 110, 'Вилка', 'шт', 3),
-(114, 110, 'Трансмиссия', 'шт', 4),
-(115, 111, 'Рама карбоновая', 'шт', 1),
-(116, 111, 'Рама алюминиевая', 'шт', 2)
+(100, 24, 'Оболочка', 'шт', 1),
+(101, 100, 'Оболочка полиамидная', 'шт', 1),
+(102, 24, 'Клипсы', 'шт', 2)
 ON CONFLICT (id) DO NOTHING;
 
-INSERT INTO enum_definition (id, classifier_node_id, description) VALUES
-(100, 111, 'Материал рамы')
-ON CONFLICT (id) DO NOTHING;
-
-INSERT INTO enum_value (id, enum_definition_id, value_str, sort_order) VALUES
-(100, 100, 'Карбон', 1),
-(101, 100, 'Алюминий', 2),
-(102, 100, 'Сталь', 3)
-ON CONFLICT (id) DO NOTHING;
+-- Перечисление оболочки одно: «Тип оболочки» на классе «Оболочка».
+-- Значения типа и материала оболочки объединены в нём.
+UPDATE enum_definition SET classifier_node_id = 100, description = 'Тип оболочки' WHERE id = 3;
+INSERT INTO enum_value (enum_definition_id, value_str, sort_order)
+SELECT 3, v.value_str, v.sort_order
+FROM (VALUES
+    ('Полиамид', 7),
+    ('Коллаген', 8)
+) v(value_str, sort_order)
+WHERE NOT EXISTS (
+    SELECT 1 FROM enum_value ev WHERE ev.enum_definition_id = 3 AND ev.value_str = v.value_str
+);
 
 INSERT INTO parameter_definition (id, classifier_node_id, name, unit_id, value_type, sort_order, is_required, param_group, overrides_id) VALUES
-(100, 110, 'Вес', 2, 'real', 1, TRUE, 'Массогабаритные характеристики', NULL),
-(101, 111, 'Материал', NULL, 'enum', 2, TRUE, 'Материал', NULL),
-(102, 111, 'Допустимая нагрузка', 2, 'real', 3, TRUE, 'Нагрузочные характеристики', NULL),
-(103, 112, 'Диаметр', 3, 'real', 2, TRUE, 'Геометрические размеры', NULL),
-(104, 113, 'Посадочный диаметр', 3, 'real', 2, TRUE, 'Геометрические размеры', NULL),
-(105, 113, 'Допустимая нагрузка', 2, 'real', 3, FALSE, 'Нагрузочные характеристики', NULL),
-(106, 115, 'Вес', 2, 'real', 1, TRUE, 'Массогабаритные характеристики', 100),
-(107, 115, 'Материал', NULL, 'enum', 2, TRUE, 'Материал', 101)
+(100, 21, 'Вес', 2, 'real', 4, FALSE, 'Массогабаритные характеристики', NULL),
+(101, 100, 'Материал', NULL, 'enum', 2, TRUE, 'Материал', NULL),
+(102, 100, 'Термостойкость', 6, 'real', 3, TRUE, 'Термообработка', NULL),
+(103, 100, 'Калибр', 3, 'real', 4, TRUE, 'Геометрические размеры', NULL),
+(104, 102, 'Калибр', 3, 'real', 2, TRUE, 'Геометрические размеры', NULL),
+(105, 25, 'Вес', 2, 'real', 3, FALSE, 'Массогабаритные характеристики', NULL),
+(106, 101, 'Вес', 2, 'real', 1, TRUE, 'Массогабаритные характеристики', 100),
+(107, 101, 'Материал', NULL, 'enum', 2, TRUE, 'Материал', 101)
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO parameter_numeric_constraint (parameter_definition_id, min_value, max_value) VALUES
-(100, 0.1, 50),
-(102, 50, 250),
-(103, 400, 750),
-(104, 400, 750),
-(105, 50, 250),
-(106, 0.5, 1.5)
+(100, 0.001, 100),
+(102, 50, 150),
+(103, 20, 200),
+(104, 20, 200),
+(105, 0.01, 50),
+(106, 0.01, 0.05)
 ON CONFLICT (parameter_definition_id) DO NOTHING;
 
-INSERT INTO parameter_enum_allowed (parameter_definition_id, enum_value_id) VALUES
-(107, 100)
+INSERT INTO parameter_enum_allowed (parameter_definition_id, enum_value_id)
+SELECT 107, id FROM enum_value WHERE enum_definition_id = 3 AND value_str = 'Полиамид'
 ON CONFLICT DO NOTHING;
 
+-- Детализация существующих изделий: оболочка и клипса попадают в свои подклассы
+UPDATE product SET classifier_node_id = 101 WHERE id = 12;
+UPDATE product SET classifier_node_id = 102 WHERE id = 13;
+
 INSERT INTO product (id, classifier_node_id, name, price, supplier, weight_gram, designation, product_type_code, unit_id) VALUES
-(200, 115, 'Рама карбоновая XC-2024', 12000, 'ООО «Веломир»', 1200, 'ВЛ-Р.001', 'purchased', 12),
-(201, 116, 'Рама алюминиевая Trail-2024', 6000, 'ООО «Веломир»', 1900, 'ВЛ-Р.002', 'purchased', 12),
-(202, 112, 'Колесо 27.5" Trail', 3500, 'ООО «Веломир»', 1900, 'ВЛ-К.001', 'purchased', 12),
-(203, 112, 'Колесо 29" XC', 3800, 'ООО «Веломир»', 2100, 'ВЛ-К.002', 'purchased', 12),
-(204, 113, 'Вилка 27.5" Trail', 5000, 'ООО «Веломир»', 1600, 'ВЛ-В.001', 'purchased', 12),
-(205, 113, 'Вилка 29" XC', 5500, 'ООО «Веломир»', 1700, 'ВЛ-В.002', 'purchased', 12),
-(206, 114, 'Трансмиссия Shimano Deore', 8000, 'ООО «Веломир»', 2500, 'ВЛ-Т.001', 'purchased', 12),
-(210, 101, 'Горный велосипед Про', 0, 'Собственное производство', 0, 'ВЛ-08.001', 'assembly', 12)
+(201, 100, 'Оболочка натуральная Ø45', 60, 'ООО «Атлантис-Пак»', 30, 'УП-01.003', 'purchased', 12),
+(202, 102, 'Клипса алюминиевая Ø45', 1, 'ООО «Поли-клип»', 1, 'УП-01.004', 'purchased', 12),
+(210, 12, 'Колбаса варёная «Классическая»', 0, 'Собственное производство', 0, 'КЛ-08.001', 'assembly', 12)
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO product_parameter_value (product_id, parameter_definition_id, value_real, value_enum_id)
-SELECT v.product_id, v.param_id, v.value_real, v.value_enum
+SELECT v.product_id, v.param_id, v.value_real, v.value_enum::integer
 FROM (VALUES
-    (200, 106, 1.2, NULL),
-    (200, 107, NULL, 100),
-    (200, 102, 120, NULL),
-    (201, 100, 1.9, NULL),
-    (201, 101, NULL, 101),
-    (201, 102, 130, NULL),
-    (202, 100, 1.9, NULL),
-    (202, 103, 584, NULL),
-    (203, 100, 2.1, NULL),
-    (203, 103, 622, NULL),
-    (204, 100, 1.6, NULL),
-    (204, 104, 584, NULL),
-    (204, 105, 110, NULL),
-    (205, 100, 1.7, NULL),
-    (205, 104, 622, NULL),
-    (206, 100, 2.5, NULL)
+    (12, 106, 0.02, NULL),
+    (12, 102, 100, NULL),
+    (12, 103, 60, NULL),
+    (201, 100, 0.03, NULL),
+    (201, 102, 75, NULL),
+    (201, 103, 45, NULL),
+    (13, 104, 60, NULL),
+    (202, 104, 45, NULL),
+    (14, 105, 1.0, NULL)
 ) v(product_id, param_id, value_real, value_enum)
+ON CONFLICT (product_id, parameter_definition_id) DO NOTHING;
+
+-- Значения перечислений берём по имени: идентификаторы зависят от порядка вставки.
+INSERT INTO product_parameter_value (product_id, parameter_definition_id, value_enum_id)
+SELECT 12, 107, id FROM enum_value WHERE enum_definition_id = 3 AND value_str = 'Полиамид'
+ON CONFLICT (product_id, parameter_definition_id) DO NOTHING;
+INSERT INTO product_parameter_value (product_id, parameter_definition_id, value_enum_id)
+SELECT 201, 101, id FROM enum_value WHERE enum_definition_id = 3 AND value_str = 'Натуральная'
 ON CONFLICT (product_id, parameter_definition_id) DO NOTHING;
 
 INSERT INTO configuration_template (product_id, parameters) VALUES
 (210, '[
-    {"key": "load_max", "label": "Допустимая нагрузка велосипеда, кг", "type": "number", "min": 50, "max": 200, "required": true, "group": "Нагрузочные характеристики"},
-    {"key": "color", "label": "Цвет рамы", "type": "enum", "choices": ["Чёрный", "Красный", "Синий"], "required": false, "group": "Оформление"}
+    {"key": "brew_temp", "label": "Температура варки, °C", "type": "number", "min": 70, "max": 120, "required": true, "group": "Термообработка"},
+    {"key": "packaging", "label": "Вид упаковки", "type": "enum", "choices": ["Вакуумная", "Плёнка", "Без упаковки"], "required": false, "group": "Упаковка"}
 ]'::JSONB)
 ON CONFLICT (product_id) DO NOTHING;
 
 INSERT INTO configuration_slot (product_id, key, label, classifier_node_id, is_required, quantity, position_no) VALUES
-(210, 'frame', 'Рама', 111, TRUE, 1, 1),
-(210, 'wheels', 'Колёса', 112, TRUE, 2, 2),
-(210, 'fork', 'Вилка', 113, TRUE, 1, 3),
-(210, 'transmission', 'Трансмиссия', 114, FALSE, 1, 4)
+(210, 'casing', 'Оболочка', 100, TRUE, 1, 1),
+(210, 'farsh', 'Фарш', 25, TRUE, 1, 2),
+(210, 'clip', 'Клипсы', 102, TRUE, 2, 3),
+(210, 'spices', 'Специи', 23, FALSE, 1, 4)
 ON CONFLICT (product_id, key) DO NOTHING;
 
 INSERT INTO configuration_rule (product_id, name, expression, description)
 SELECT 210, v.name, v.expression::JSONB, v.description
 FROM (VALUES
-    ('Совместимость колеса и вилки',
-     '{"op":"eq","args":[{"slot_param":{"slot":"wheels","param_id":103}},{"slot_param":{"slot":"fork","param_id":104}}]}',
-     'Подберите колёса и вилку одного посадочного диаметра'),
-    ('Доля веса рамы',
-     '{"op":"lt","args":[{"slot_param":{"slot":"frame","param_id":100}},{"op":"mul","args":[{"const":0.5},{"total_weight":{}}]}]}',
-     'Облегчите раму или добавьте более тяжёлые компоненты'),
-    ('Материал рамы',
-     '{"op":"in","args":[{"slot_param":{"slot":"frame","param_id":101}},{"const":["Карбон","Алюминий"]}]}',
-     'Допустимы только карбоновые и алюминиевые рамы'),
-    ('Нагрузка рамы',
-     '{"op":"gte","args":[{"slot_param":{"slot":"frame","param_id":102}},{"param":"load_max"}]}',
-     'Выберите раму с большей допустимой нагрузкой или снизьте требуемую нагрузку велосипеда')
+    ('Совместимость оболочки и клипс',
+     '{"op":"eq","args":[{"slot_param":{"slot":"casing","param_id":103}},{"slot_param":{"slot":"clip","param_id":104}}]}',
+     'Подберите клипсы под калибр оболочки'),
+    ('Доля фарша в батоне',
+     '{"op":"gte","args":[{"slot_param":{"slot":"farsh","param_id":105}},{"op":"mul","args":[{"const":0.8},{"total_weight":{}}]}]}',
+     'Увеличьте массу фарша или уменьшите массу остальных компонентов'),
+    ('Материал оболочки',
+     '{"op":"in","args":[{"slot_param":{"slot":"casing","param_id":101}},{"const":["Натуральная","Полиамид"]}]}',
+     'Допустимы натуральная и полиамидная оболочки'),
+    ('Термостойкость оболочки',
+     '{"op":"gte","args":[{"slot_param":{"slot":"casing","param_id":102}},{"param":"brew_temp"}]}',
+     'Выберите оболочку, выдерживающую температуру варки, или снизьте температуру')
 ) v(name, expression, description)
 WHERE NOT EXISTS (SELECT 1 FROM configuration_rule r WHERE r.product_id = 210 AND lower(r.name) = lower(v.name));
 
 INSERT INTO configuration_default_rule (name, expression, description) VALUES
-('Совместимость колеса и вилки',
- '{"op":"eq","args":[{"slot_param":{"slot":"wheels","param_id":103}},{"slot_param":{"slot":"fork","param_id":104}}]}'::JSONB,
- 'Подберите колёса и вилку одного посадочного диаметра'),
-('Материал рамы',
- '{"op":"in","args":[{"slot_param":{"slot":"frame","param_id":101}},{"const":["Карбон","Алюминий"]}]}'::JSONB,
- 'Допустимы только карбоновые и алюминиевые рамы')
+('Совместимость оболочки и клипс',
+ '{"op":"eq","args":[{"slot_param":{"slot":"casing","param_id":103}},{"slot_param":{"slot":"clip","param_id":104}}]}'::JSONB,
+ 'Подберите клипсы под калибр оболочки'),
+('Материал оболочки',
+ '{"op":"in","args":[{"slot_param":{"slot":"casing","param_id":101}},{"const":["Натуральная","Полиамид"]}]}'::JSONB,
+ 'Допустимы натуральная и полиамидная оболочки'),
+('Температура варки не выше 95 °C',
+ '{"op":"lte","args":[{"param":"brew_temp"},{"const":95}]}'::JSONB,
+ 'Снизьте температуру варки: допускается не выше 95 °C')
 ON CONFLICT (lower(name)) DO NOTHING;
+
+
+-- =====================================================
+-- 16.11. Демо: шаблоны ещё девяти колбас и набора
+-- =====================================================
+DO $$
+DECLARE
+    v_params JSONB := '[{"key": "brew_temp", "label": "Температура варки, °C", "type": "number", "min": 70, "max": 120, "required": true, "group": "Термообработка"}, {"key": "packaging", "label": "Вид упаковки", "type": "enum", "choices": ["Вакуумная", "Плёнка", "Без упаковки"], "required": false, "group": "Упаковка"}]';
+    v_slots JSONB := '[{"key": "casing", "label": "Оболочка", "node_id": 100, "is_required": true, "qty": 1, "pos": 0}, {"key": "farsh", "label": "Фарш", "node_id": 25, "is_required": true, "qty": 1, "pos": 1}, {"key": "clip", "label": "Клипсы", "node_id": 102, "is_required": true, "qty": 2, "pos": 2}, {"key": "spices", "label": "Специи", "node_id": 23, "is_required": false, "qty": 1, "pos": 3}]';
+    v_kit_params JSONB := '[{"key": "packaging", "label": "Упаковка набора", "type": "enum", "choices": ["Подарочная", "Плёнка"], "required": false, "group": "Упаковка"}]';
+    v_kit_slots JSONB := '[{"key": "boiled", "label": "Колбаса варёная", "node_id": 12, "is_required": true, "qty": 1, "pos": 0}, {"key": "liver", "label": "Колбаса ливерная", "node_id": 15, "is_required": true, "qty": 1, "pos": 1}]';
+    v_product INTEGER;
+BEGIN
+    FOREACH v_product IN ARRAY ARRAY[1, 2, 5, 16, 17, 18, 36, 46] LOOP
+        INSERT INTO configuration_template (product_id, parameters)
+        VALUES (v_product, v_params)
+        ON CONFLICT (product_id) DO NOTHING;
+
+        INSERT INTO configuration_slot (product_id, key, label, classifier_node_id, is_required, quantity, position_no)
+        SELECT v_product, s.key, s.label, s.node_id, s.is_required, s.qty, s.pos
+        FROM jsonb_to_recordset(v_slots) AS s(key TEXT, label TEXT, node_id INTEGER, is_required BOOLEAN, qty NUMERIC, pos INTEGER)
+        ON CONFLICT (product_id, key) DO NOTHING;
+
+        INSERT INTO configuration_rule (product_id, name, expression, description)
+        SELECT v_product, r.name, r.expression, r.description
+        FROM (VALUES
+            ('Совместимость оболочки и клипс', '{"op": "eq", "args": [{"slot_param": {"slot": "casing", "param_id": 103}}, {"slot_param": {"slot": "clip", "param_id": 104}}]}'::JSONB, 'Подберите клипсы под калибр оболочки'),
+            ('Материал оболочки', '{"op": "in", "args": [{"slot_param": {"slot": "casing", "param_id": 101}}, {"const": ["Натуральная", "Полиамид"]}]}'::JSONB, 'Допустимы натуральная и полиамидная оболочки'),
+            ('Доля фарша в батоне', '{"op": "gte", "args": [{"slot_param": {"slot": "farsh", "param_id": 105}}, {"op": "mul", "args": [{"const": 0.8}, {"total_weight": {}}]}]}'::JSONB, 'Увеличьте массу фарша или уменьшите массу остальных компонентов'),
+            ('Термостойкость оболочки', '{"op": "gte", "args": [{"slot_param": {"slot": "casing", "param_id": 102}}, {"param": "brew_temp"}]}'::JSONB, 'Выберите оболочку, выдерживающую температуру варки, или снизьте температуру')
+        ) AS r(name, expression, description)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM configuration_rule cr
+            WHERE cr.product_id = v_product AND lower(cr.name) = lower(r.name)
+        );
+    END LOOP;
+
+    -- Набор «Мясная классика»: две позиции и проверка веса набора
+    INSERT INTO configuration_template (product_id, parameters)
+    VALUES (15, v_kit_params)
+    ON CONFLICT (product_id) DO NOTHING;
+
+    INSERT INTO configuration_slot (product_id, key, label, classifier_node_id, is_required, quantity, position_no)
+    SELECT 15, s.key, s.label, s.node_id, s.is_required, s.qty, s.pos
+    FROM jsonb_to_recordset(v_kit_slots) AS s(key TEXT, label TEXT, node_id INTEGER, is_required BOOLEAN, qty NUMERIC, pos INTEGER)
+    ON CONFLICT (product_id, key) DO NOTHING;
+
+    INSERT INTO configuration_rule (product_id, name, expression, description)
+    SELECT 15, 'Вес набора', '{"op": "gte", "args": [{"total_weight": {}}, {"const": 0.8}]}'::JSONB, 'Выберите обе позиции набора'
+    WHERE NOT EXISTS (
+        SELECT 1 FROM configuration_rule WHERE product_id = 15 AND lower(name) = lower('Вес набора')
+    );
+END $$;
+
+-- =====================================================
+-- 16.10. Нормализация справочника: группы параметров
+-- =====================================================
+UPDATE parameter_definition pd
+SET param_group = g.param_group
+FROM (VALUES
+    (1, 'Массовая доля белка', 'Пищевая ценность'),
+    (1, 'Массовая доля жира', 'Пищевая ценность'),
+    (1, 'Срок годности', 'Хранение'),
+    (1, 'Температура хранения', 'Хранение'),
+    (2, 'Температура варки', 'Термообработка'),
+    (2, 'Время варки', 'Термообработка'),
+    (2, 'Диаметр батона', 'Геометрические размеры'),
+    (2, 'Содержание соли', 'Состав'),
+    (3, 'Длительность копчения', 'Копчение'),
+    (3, 'Выдержка после копчения', 'Копчение'),
+    (3, 'Порода древесины', 'Копчение'),
+    (4, 'Выдержка посола', 'Посол'),
+    (4, 'Выход продукта', 'Выход'),
+    (21, 'Массовая доля влаги', 'Состав'),
+    (21, 'Срок хранения', 'Хранение'),
+    (21, 'Температура хранения', 'Хранение'),
+    (24, 'Длина единицы', 'Геометрические размеры'),
+    (24, 'Количество в упаковке', 'Упаковка'),
+    (25, 'Выход полуфабриката', 'Выход'),
+    (25, 'Срок хранения', 'Хранение'),
+    (26, 'Количество изделий', 'Состав набора'),
+    (26, 'Масса набора', 'Состав набора')
+) g(node_id, name, param_group)
+WHERE pd.classifier_node_id = g.node_id AND pd.name = g.name AND pd.param_group IS NULL;
 
 SELECT sync_id_sequences();
 -- CONFIGURATION_V16_END
+-- CONFIGURATION_V17_BEGIN
+-- =====================================================
+-- 17. Функции ограничений и их аргументы (ERD: FUN_COMP1, ARG_FUN1, CONST111)
+-- =====================================================
+CREATE TABLE IF NOT EXISTS constraint_function (
+    id SERIAL PRIMARY KEY,
+    source TEXT NOT NULL CHECK (source IN ('rule', 'default_rule', 'function')),
+    source_id INTEGER NOT NULL,
+    product_id INTEGER REFERENCES product(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    return_type TEXT NOT NULL CHECK (return_type IN ('boolean', 'number', 'text')),
+    description TEXT NOT NULL DEFAULT '',
+    UNIQUE (source, source_id)
+);
+COMMENT ON TABLE constraint_function IS 'FUN_COMP1 — функции ограничений: правила изделия, правила по умолчанию, функции библиотеки';
+COMMENT ON COLUMN constraint_function.source IS 'rule — правило шаблона, default_rule — правило по умолчанию, function — функция библиотеки';
+COMMENT ON COLUMN constraint_function.product_id IS 'изделие-шаблон для правил; NULL для общих правил и функций';
+
+CREATE TABLE IF NOT EXISTS constraint_constant (
+    id SERIAL PRIMARY KEY,
+    function_id INTEGER NOT NULL REFERENCES constraint_function(id) ON DELETE CASCADE,
+    value_type TEXT NOT NULL CHECK (value_type IN ('int', 'real', 'str', 'bool', 'list')),
+    value_int INTEGER,
+    value_real NUMERIC(20, 6),
+    value_str TEXT,
+    value_bool BOOLEAN,
+    value_list JSONB,
+    CHECK (
+        (value_type = 'int'  AND value_int IS NOT NULL AND value_real IS NULL AND value_str IS NULL AND value_bool IS NULL AND value_list IS NULL)
+        OR (value_type = 'real' AND value_int IS NULL AND value_real IS NOT NULL AND value_str IS NULL AND value_bool IS NULL AND value_list IS NULL)
+        OR (value_type = 'str'  AND value_int IS NULL AND value_real IS NULL AND value_str IS NOT NULL AND value_bool IS NULL AND value_list IS NULL)
+        OR (value_type = 'bool' AND value_int IS NULL AND value_real IS NULL AND value_str IS NULL AND value_bool IS NOT NULL AND value_list IS NULL)
+        OR (value_type = 'list' AND value_int IS NULL AND value_real IS NULL AND value_str IS NULL AND value_bool IS NULL AND value_list IS NOT NULL)
+    )
+);
+COMMENT ON TABLE constraint_constant IS 'CONST111 — константы (коэффициенты и пороги) функций ограничений';
+COMMENT ON COLUMN constraint_constant.value_list IS 'список значений для оператора in';
+
+CREATE TABLE IF NOT EXISTS constraint_argument (
+    id SERIAL PRIMARY KEY,
+    function_id INTEGER NOT NULL REFERENCES constraint_function(id) ON DELETE CASCADE,
+    position_no INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    argument_kind TEXT NOT NULL CHECK (argument_kind IN ('param', 'slot_param', 'arg', 'const', 'call', 'total_weight')),
+    param_key TEXT,
+    slot_key TEXT,
+    parameter_definition_id INTEGER REFERENCES parameter_definition(id) ON DELETE SET NULL,
+    called_function_id INTEGER REFERENCES configuration_function(id) ON DELETE SET NULL,
+    constant_id INTEGER REFERENCES constraint_constant(id) ON DELETE CASCADE,
+    UNIQUE (function_id, path)
+);
+COMMENT ON TABLE constraint_argument IS 'ARG_FUN1 — аргументы функций ограничений: параметры изделия, параметры компонентов, формальные аргументы, константы и вложенные вызовы';
+COMMENT ON COLUMN constraint_argument.path IS 'путь операнда в выражении: пусто — корень, args[i] — i-й аргумент оператора';
+COMMENT ON COLUMN constraint_argument.argument_kind IS 'param — параметр шаблона, slot_param — параметр выбранного компонента, arg — формальный аргумент функции, const — константа, call — вложенный вызов, total_weight — вес сборки';
+CREATE INDEX IF NOT EXISTS constraint_argument_function_idx ON constraint_argument(function_id, position_no);
+
+-- Разбор выражения на аргументы (обход дерева op/call)
+CREATE OR REPLACE FUNCTION collect_constraint_arguments(p_function_id INTEGER, p_expression JSONB, p_path TEXT)
+RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE
+    v_value JSONB;
+    v_text TEXT;
+    v_kind TEXT;
+    v_constant_id INTEGER;
+    v_param_id INTEGER;
+    v_called_id INTEGER;
+    v_position INTEGER;
+    v_index INTEGER;
+BEGIN
+    IF p_expression IS NULL OR jsonb_typeof(p_expression) <> 'object' THEN
+        RETURN;
+    END IF;
+
+    v_kind := CASE
+        WHEN p_expression ? 'param' THEN 'param'
+        WHEN p_expression ? 'slot_param' THEN 'slot_param'
+        WHEN p_expression ? 'arg' THEN 'arg'
+        WHEN p_expression ? 'const' THEN 'const'
+        WHEN p_expression ? 'total_weight' THEN 'total_weight'
+        WHEN p_expression ? 'call' THEN 'call'
+    END;
+
+    -- оператор: аргументы вложены, собственной строки аргумента нет
+    IF v_kind IS NULL THEN
+        IF jsonb_typeof(p_expression->'args') = 'array' THEN
+            FOR v_index IN 0 .. jsonb_array_length(p_expression->'args') - 1 LOOP
+                PERFORM collect_constraint_arguments(p_function_id, p_expression->'args'->v_index,
+                                                     (CASE WHEN p_path = '' THEN '' ELSE p_path || '.' END) || 'args[' || v_index || ']');
+            END LOOP;
+        END IF;
+        RETURN;
+    END IF;
+
+    IF v_kind = 'const' THEN
+        v_value := p_expression->'const';
+        CASE jsonb_typeof(v_value)
+            WHEN 'number' THEN
+                v_text := v_value #>> '{}';
+                IF v_text ~ '^-?[0-9]+$' THEN
+                    INSERT INTO constraint_constant (function_id, value_type, value_int)
+                    VALUES (p_function_id, 'int', v_text::INTEGER) RETURNING id INTO v_constant_id;
+                ELSE
+                    INSERT INTO constraint_constant (function_id, value_type, value_real)
+                    VALUES (p_function_id, 'real', v_text::NUMERIC) RETURNING id INTO v_constant_id;
+                END IF;
+            WHEN 'string' THEN
+                INSERT INTO constraint_constant (function_id, value_type, value_str)
+                VALUES (p_function_id, 'str', v_value #>> '{}') RETURNING id INTO v_constant_id;
+            WHEN 'boolean' THEN
+                INSERT INTO constraint_constant (function_id, value_type, value_bool)
+                VALUES (p_function_id, 'bool', (v_value #>> '{}')::BOOLEAN) RETURNING id INTO v_constant_id;
+            WHEN 'array' THEN
+                INSERT INTO constraint_constant (function_id, value_type, value_list)
+                VALUES (p_function_id, 'list', v_value) RETURNING id INTO v_constant_id;
+            ELSE
+                RAISE EXCEPTION 'Неподдерживаемая константа в правиле: %', v_value;
+        END CASE;
+    ELSIF v_kind = 'slot_param' THEN
+        v_param_id := (SELECT id FROM parameter_definition
+                       WHERE id = (p_expression->'slot_param'->>'param_id')::INTEGER);
+    ELSIF v_kind = 'call' THEN
+        v_called_id := (SELECT id FROM configuration_function
+                        WHERE id = (p_expression->>'call')::INTEGER);
+    END IF;
+
+    SELECT COALESCE(MAX(position_no), 0) + 1 INTO v_position
+    FROM constraint_argument WHERE function_id = p_function_id;
+
+    INSERT INTO constraint_argument (function_id, position_no, path, argument_kind, param_key,
+                                     slot_key, parameter_definition_id, called_function_id, constant_id)
+    VALUES (p_function_id, v_position, p_path, v_kind,
+            CASE WHEN v_kind IN ('param', 'arg') THEN p_expression->>v_kind END,
+            CASE WHEN v_kind = 'slot_param' THEN p_expression->'slot_param'->>'slot' END,
+            v_param_id, v_called_id, v_constant_id);
+
+    IF v_kind = 'call' AND jsonb_typeof(p_expression->'args') = 'array' THEN
+        FOR v_index IN 0 .. jsonb_array_length(p_expression->'args') - 1 LOOP
+            PERFORM collect_constraint_arguments(p_function_id, p_expression->'args'->v_index,
+                                                 (CASE WHEN p_path = '' THEN '' ELSE p_path || '.' END) || 'args[' || v_index || ']');
+        END LOOP;
+    END IF;
+END;
+$$;
+
+-- Пересборка нормализованного представления одного правила/функции
+CREATE OR REPLACE FUNCTION sync_constraint_definition(p_source TEXT, p_source_id INTEGER)
+RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE
+    v_name TEXT;
+    v_expression JSONB;
+    v_product_id INTEGER;
+    v_return_type TEXT;
+    v_description TEXT;
+    v_function_id INTEGER;
+BEGIN
+    IF p_source = 'rule' THEN
+        SELECT r.name, r.expression, r.product_id, 'boolean', COALESCE(r.description, '')
+        INTO v_name, v_expression, v_product_id, v_return_type, v_description
+        FROM configuration_rule r WHERE r.id = p_source_id;
+    ELSIF p_source = 'default_rule' THEN
+        SELECT d.name, d.expression, NULL, 'boolean', COALESCE(d.description, '')
+        INTO v_name, v_expression, v_product_id, v_return_type, v_description
+        FROM configuration_default_rule d WHERE d.id = p_source_id;
+    ELSIF p_source = 'function' THEN
+        SELECT f.name, f.expression, NULL, f.return_type, ''
+        INTO v_name, v_expression, v_product_id, v_return_type, v_description
+        FROM configuration_function f WHERE f.id = p_source_id;
+    ELSE
+        RAISE EXCEPTION 'Неизвестный источник функции ограничений: %', p_source;
+    END IF;
+
+    IF v_expression IS NULL THEN
+        RETURN;  -- исходная запись уже удалена
+    END IF;
+
+    INSERT INTO constraint_function (source, source_id, product_id, name, return_type, description)
+    VALUES (p_source, p_source_id, v_product_id, v_name, v_return_type, v_description)
+    ON CONFLICT (source, source_id) DO UPDATE
+        SET product_id = EXCLUDED.product_id,
+            name = EXCLUDED.name,
+            return_type = EXCLUDED.return_type,
+            description = EXCLUDED.description
+    RETURNING id INTO v_function_id;
+
+    DELETE FROM constraint_argument WHERE function_id = v_function_id;
+    DELETE FROM constraint_constant WHERE function_id = v_function_id;
+    PERFORM collect_constraint_arguments(v_function_id, v_expression, '');
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION sync_constraint_definition_trigger()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    v_source TEXT;
+BEGIN
+    v_source := CASE TG_TABLE_NAME
+        WHEN 'configuration_rule' THEN 'rule'
+        WHEN 'configuration_default_rule' THEN 'default_rule'
+        WHEN 'configuration_function' THEN 'function'
+    END;
+    IF TG_OP = 'DELETE' THEN
+        DELETE FROM constraint_function WHERE source = v_source AND source_id = OLD.id;
+        RETURN OLD;
+    END IF;
+    PERFORM sync_constraint_definition(v_source, NEW.id);
+    RETURN NEW;
+END;
+$$;
+
+-- Нормализация уже существующих правил и функций
+SELECT sync_constraint_definition('function', id) FROM configuration_function;
+SELECT sync_constraint_definition('default_rule', id) FROM configuration_default_rule;
+SELECT sync_constraint_definition('rule', id) FROM configuration_rule;
+
+DROP TRIGGER IF EXISTS trg_sync_constraint_rule ON configuration_rule;
+CREATE TRIGGER trg_sync_constraint_rule
+    AFTER INSERT OR UPDATE OR DELETE ON configuration_rule
+    FOR EACH ROW EXECUTE FUNCTION sync_constraint_definition_trigger();
+
+DROP TRIGGER IF EXISTS trg_sync_constraint_default_rule ON configuration_default_rule;
+CREATE TRIGGER trg_sync_constraint_default_rule
+    AFTER INSERT OR UPDATE OR DELETE ON configuration_default_rule
+    FOR EACH ROW EXECUTE FUNCTION sync_constraint_definition_trigger();
+
+DROP TRIGGER IF EXISTS trg_sync_constraint_function ON configuration_function;
+CREATE TRIGGER trg_sync_constraint_function
+    AFTER INSERT OR UPDATE OR DELETE ON configuration_function
+    FOR EACH ROW EXECUTE FUNCTION sync_constraint_definition_trigger();
+-- CONFIGURATION_V17_END
 
 -- Отметка для bootstrap: все объекты и начальные данные уже загружены.
 CREATE TABLE schema_version (
     version INTEGER NOT NULL
 );
 
-INSERT INTO schema_version (version) VALUES (16);
+INSERT INTO schema_version (version) VALUES (17);

@@ -6,6 +6,7 @@ urlpatterns = [
     path('tree/', api_views.api_tree, name='api_tree'),
     path('categories/', api_views.api_categories, name='api_categories'),
     path('categories/add/', api_views.api_add_category, name='api_add_category'),
+    path('categories/import/', api_views.api_import_classifier, name='api_import_classifier'),
     path('categories/move/', api_views.api_move_category, name='api_move_category'),
     path('categories/reorder/', api_views.api_reorder_category, name='api_reorder_category'),
     path('categories/move-metadata/', api_views.api_nodes_move_metadata, name='api_nodes_move_metadata'),

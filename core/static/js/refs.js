@@ -133,17 +133,40 @@ tabLoaders.refs = function () {
                         }).join('')
                         + '</select>';
                 } },
+                { title: 'Диапазон', num: true, render: function (p) {
+                    if (p.value_type !== 'int' && p.value_type !== 'real') return '<span class="muted">—</span>';
+                    var hasRange = p.max_value !== null && p.max_value !== undefined;
+                    var minVal = hasRange ? p.min_value : '';
+                    var maxVal = hasRange ? p.max_value : '';
+                    return '<span class="param-range">'
+                        + '<input class="parameter-min" type="number" step="any" placeholder="мин" value="' + minVal + '">'
+                        + '<span class="param-range-sep">–</span>'
+                        + '<input class="parameter-max" type="number" step="any" placeholder="макс" value="' + maxVal + '">'
+                        + '</span>';
+                } },
                 { title: 'Обяз.', render: function (p) { return '<input type="checkbox" class="parameter-required"' + (p.is_required ? ' checked' : '') + '>'; } },
                 { title: 'Группа', render: function (p) { return '<input class="parameter-group" value="' + escapeHtml(p.param_group || '') + '">'; } },
                 { title: 'Переопределяет', render: function (p) { return p.overrides_id ? escapeHtml(paramNames[p.overrides_id] || ('id ' + p.overrides_id)) : '<span class="muted">—</span>'; } },
                 { title: 'Допустимые значения', render: function (p) {
                     if (p.value_type !== 'enum') return '<span class="muted">—</span>';
-                    var allowed = p.allowed_enum_value_ids || [];
-                    var options = (p.enum_values || []).map(function (v) {
-                        var selected = allowed.indexOf(v.id) !== -1 ? ' selected' : '';
-                        return '<option value="' + v.id + '"' + selected + '>' + escapeHtml(enumValueText(v)) + '</option>';
+                    var values = p.enum_values || [];
+                    if (!values.length) return '<span class="muted">нет значений</span>';
+                    var isOverride = !!p.overrides_id;
+                    var effective = p.effective_enum_value_ids || [];
+                    var checkedIds = effective.length ? effective : values.map(function (v) { return v.id; });
+                    var parentIds = p.parent_enum_value_ids || [];
+                    var title = isOverride
+                        ? 'Отметьте значения, разрешённые этому классу. Если отмечены все значения родителя — сужения нет'
+                        : 'Базовый класс: допустимы все значения перечисления. Ограничивать можно только в классах-потомках (переопределением)';
+                    var body = values.map(function (v) {
+                        var checked = checkedIds.indexOf(v.id) !== -1 ? ' checked' : '';
+                        var disabled = isOverride ? '' : ' disabled';
+                        return '<label class="enum-allowed-item"><input type="checkbox" class="parameter-enum-allowed-box" value="' + v.id + '"' + checked + disabled + '> ' + escapeHtml(enumValueText(v)) + '</label>';
                     }).join('');
-                    return '<select class="parameter-enum-allowed" multiple size="3" title="Ничего не выбрано = допустимы все значения">' + options + '</select>';
+                    return '<div class="parameter-enum-allowed' + (isOverride ? '' : ' parameter-enum-allowed-locked') + '"'
+                        + ' data-override="' + (isOverride ? '1' : '0') + '"'
+                        + ' data-parent-allowed="' + parentIds.join(',') + '"'
+                        + ' title="' + escapeHtml(title) + '">' + body + '</div>';
                 } },
                 { title: 'Действия', className: 'action-cell', render: function () {
                     return '<button type="button" class="parameter-save">Сохранить</button>'
@@ -193,14 +216,28 @@ openTabFromHash();
 document.getElementById('parameterDefinitionForm').addEventListener('submit', function (e) {
     e.preventDefault();
     var overridesId = document.getElementById('parameterOverrides').value;
+    var typeValue = document.getElementById('parameterType').value;
+    var minRaw = document.getElementById('parameterMin').value.trim();
+    var maxRaw = document.getElementById('parameterMax').value.trim();
     apiRequest('/api/parameters/create/', 'POST', {
         classifier_node_id: document.getElementById('parameterClassSelect').value,
         name: document.getElementById('parameterName').value,
-        value_type: document.getElementById('parameterType').value,
+        value_type: typeValue,
         unit_id: document.getElementById('parameterUnitSelect').value,
         is_required: document.getElementById('parameterRequired').checked,
         param_group: document.getElementById('parameterGroup').value.trim() || null,
         overrides_id: overridesId ? Number(overridesId) : null
+    }).then(function (pd) {
+        if (typeValue !== 'int' && typeValue !== 'real') return null;
+        if (minRaw === '' && maxRaw === '') return null;
+        if (minRaw === '' || maxRaw === '') {
+            throw new Error('Укажите обе границы диапазона или оставьте обе пустыми');
+        }
+        var payload = { parameter_definition_id: pd.id, min_value: Number(minRaw), max_value: Number(maxRaw) };
+        if (payload.min_value > payload.max_value) {
+            throw new Error('Минимум не может быть больше максимума');
+        }
+        return apiRequest('/api/parameter-constraint/create/', 'POST', payload);
     }).then(function () {
         showMessage('Параметр создан', 'success');
         document.getElementById('parameterDefinitionForm').reset();
@@ -309,7 +346,22 @@ document.getElementById('paramsTable').addEventListener('click', function (e) {
     var requiredInput = tr.querySelector('.parameter-required');
     var groupInput = tr.querySelector('.parameter-group');
     var typeSelect = tr.querySelector('.parameter-type');
-    var allowedSelect = tr.querySelector('.parameter-enum-allowed');
+    var allowedBox = tr.querySelector('.parameter-enum-allowed');
+    var allowedBoxes = tr.querySelectorAll('.parameter-enum-allowed-box');
+    var enumIds = null;
+    if (typeSelect.value === 'enum' && allowedBox && allowedBox.getAttribute('data-override') === '1' && allowedBoxes.length) {
+        var checkedIds = Array.prototype.slice.call(allowedBoxes).filter(function (box) { return box.checked; })
+            .map(function (box) { return Number(box.value); });
+        if (!checkedIds.length) { showMessage('Отметьте хотя бы одно допустимое значение', 'error'); return; }
+        var parentIds = (allowedBox.getAttribute('data-parent-allowed') || '').split(',')
+            .filter(Boolean).map(Number);
+        if (!parentIds.length) {
+            parentIds = Array.prototype.slice.call(allowedBoxes).map(function (box) { return Number(box.value); });
+        }
+        var sameAsParent = checkedIds.length === parentIds.length &&
+            checkedIds.every(function (id) { return parentIds.indexOf(id) !== -1; });
+        enumIds = sameAsParent ? [] : checkedIds;
+    }
     apiRequest('/api/parameters/update/', 'PUT', {
         parameter_definition_id: row.getAttribute('data-id'),
         name: row.querySelector('.parameter-name').value,
@@ -318,15 +370,46 @@ document.getElementById('paramsTable').addEventListener('click', function (e) {
         is_required: requiredInput ? requiredInput.checked : false,
         param_group: groupInput ? (groupInput.value.trim() || null) : null
     }).then(function () {
-        if (typeSelect.value === 'enum' && allowedSelect) {
-            var ids = Array.prototype.slice.call(allowedSelect.selectedOptions).map(function (o) { return Number(o.value); });
-            return apiRequest('/api/parameters/' + row.getAttribute('data-id') + '/enum-allowed/', 'POST', { enum_value_ids: ids });
+        if (enumIds !== null) {
+            return apiRequest('/api/parameters/' + row.getAttribute('data-id') + '/enum-allowed/', 'POST', { enum_value_ids: enumIds });
         }
+    }).then(function () {
+        return saveParameterRange(row.getAttribute('data-id'), tr, typeSelect.value);
     }).then(function () {
         showMessage('Параметр сохранён', 'success');
         tabLoaders.refs();
     }).catch(function (err) { showMessage(err.message, 'error'); });
 });
+
+// Сохраняет диапазон min/max для числового параметра (пустые поля = убрать ограничение)
+function saveParameterRange(paramId, tr, typeValue) {
+    if (typeValue !== 'int' && typeValue !== 'real') return Promise.resolve();
+    var minInput = tr.querySelector('.parameter-min');
+    var maxInput = tr.querySelector('.parameter-max');
+    if (!minInput || !maxInput) return Promise.resolve();
+    var minRaw = minInput.value.trim();
+    var maxRaw = maxInput.value.trim();
+    return apiRequest('/api/parameters/' + paramId + '/constraint/').then(function (current) {
+        if (minRaw === '' && maxRaw === '') {
+            return current
+                ? apiRequest('/api/parameters/' + paramId + '/constraint/delete/', 'DELETE')
+                : null;
+        }
+        if (minRaw === '' || maxRaw === '') {
+            throw new Error('Укажите обе границы диапазона или оставьте обе пустыми');
+        }
+        var payload = {
+            parameter_definition_id: Number(paramId),
+            min_value: Number(minRaw),
+            max_value: Number(maxRaw)
+        };
+        if (payload.min_value > payload.max_value) {
+            throw new Error('Минимум не может быть больше максимума');
+        }
+        return apiRequest(current ? '/api/parameter-constraint/update/' : '/api/parameter-constraint/create/',
+            current ? 'PUT' : 'POST', payload);
+    });
+}
 
 function deleteReference(url, body, title) {
     if (!confirm('Удалить ' + title + '?')) return;

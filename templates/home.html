@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Классификатор изделий</title>
-    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=202612070613">
+    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=202612110620">
     <link rel="stylesheet" href="{% static 'css/order-print.css' %}">
 </head>
 <body>
@@ -39,6 +39,8 @@
                     <button type="button" id="openModalBtn">+ Добавить</button>
                     <button type="button" id="openMoveModalBtn">Переместить</button>
                     <button type="button" id="openProductSearchBtn">Поиск изделий</button>
+                    <button type="button" id="importClassifierBtn" title="Импорт классов и изделий из JSON внешней системы">Импорт</button>
+                    <input type="file" id="importClassifierFile" accept=".json,application/json" hidden>
                 </div>
                 <h2>Дерево категорий</h2>
                 <div id="treeContainer"><p class="muted">Загрузка...</p></div>
@@ -186,64 +188,46 @@
     <!-- ======================= КОНФИГУРАТОР И ЗАКАЗЫ ======================= -->
     <section id="tab-configurator" class="tab configurator-tab" hidden>
         <h2>Конфигуратор изделий и заказы</h2>
+
         <h3>Типовые изделия</h3>
         <div id="configTemplates"></div>
-        <h3>Шаблон параметров изделия</h3>
-        <div class="form-row">
+
+        <h3>Изделие</h3>
+        <div class="form-row config-product-bar">
             <label for="configProductSelect">Изделие:</label>
-            <select id="configProductSelect"><option value="">— Выберите изделие —</option></select>
-            <button id="configSaveTemplate" class="primary" type="button">Сохранить шаблон параметров</button>
+            <select id="configProductSelect" title="Показаны изделия, у которых может быть состав"><option value="">— Выберите изделие —</option></select>
+        </div>
+        <p id="configProductHint" class="hint"></p>
+
+        <h3>Параметры изделия</h3>
+        <div class="form-row">
             <button id="configAddParameter" type="button">Добавить параметр</button>
+            <button id="configSaveParameters" class="primary" type="button">Сохранить параметры</button>
         </div>
         <div id="configParameters"></div>
-        <h3>Компоненты сборки (слоты)</h3>
-        <p class="hint">Слоты задают позиции скелетной спецификации: класс допустимых компонентов, обязательность и количество на изделие. Сохраняются вместе с шаблоном параметров.</p>
-        <div class="form-row"><button id="configAddSlot" type="button">Добавить слот</button></div>
-        <div id="configSlots"></div>
-        <h3>Правила конфигурации</h3>
-        <form id="configRuleForm" class="config-rule-form">
-            <label for="configRuleName">Название правила</label>
-            <input id="configRuleName" placeholder="Например, допустимая ширина" required>
-            <div class="config-rule-modes">
-                <label><input type="radio" name="configRuleMode" value="simple" checked> Простое условие</label>
-                <label><input type="radio" name="configRuleMode" value="complex"> Сложное выражение</label>
-            </div>
-            <div id="configRuleConditions"></div>
-            <div id="configComplexEditor" hidden></div>
-            <label for="configRuleDescription">Рекомендация при нарушении (необязательно)</label>
-            <textarea id="configRuleDescription" rows="2" placeholder="Что посоветовать пользователю, если правило нарушено"></textarea>
-            <div class="form-row">
-                <button id="configRuleSubmit" class="primary" type="submit">Добавить правило</button>
-                <button id="configRuleCancelEdit" type="button" hidden>Отменить изменение</button>
-            </div>
-        </form>
-        <div id="configRules"></div>
-        <h3>Правила по умолчанию</h3>
-        <p class="hint">Общая библиотека базовых правил совместимости. Примените выбранные правила к шаблону текущего изделия — они скопируются в его правила с проверкой на параметры и слоты.</p>
+
+        <h3>Позиции сборки (слоты)</h3>
         <div class="form-row">
-            <button id="configApplyDefaultRules" type="button">Применить к шаблону</button>
-            <button id="configAddDefaultRule" type="button">Добавить правило в библиотеку</button>
+            <button id="configAddSlot" type="button">Добавить слот</button>
+            <button id="configSaveSlots" class="primary" type="button">Сохранить слоты</button>
         </div>
-        <div id="configDefaultRules"></div>
-        <form id="configDefaultRuleForm" class="config-rule-form" hidden>
-            <label for="configDefaultRuleName">Название</label>
-            <input id="configDefaultRuleName" required>
-            <label for="configDefaultRuleDescription">Рекомендация при нарушении</label>
-            <textarea id="configDefaultRuleDescription" rows="2"></textarea>
-            <label for="configDefaultRuleExpression">Выражение (JSON)</label>
-            <textarea id="configDefaultRuleExpression" rows="5" placeholder='{"op":"eq","args":[{"slot_param":{"slot":"wheels","param_id":103}},{"slot_param":{"slot":"fork","param_id":104}}]}'></textarea>
-            <div class="form-row">
-                <button class="primary" type="submit">Сохранить в библиотеку</button>
-                <button id="configCancelDefaultRule" type="button">Отмена</button>
-            </div>
-        </form>
-        <h3>Проверка и варианты исполнения</h3>
+        <div id="configSlots"></div>
+
+        <h3>Подбор компонентов</h3>
         <div id="configComponents"></div>
-        <div id="configCheck" class="form-row"><button id="configValidate" type="button">Проверить конфигурацию</button><button id="configCreateVariant" class="primary" type="button">Создать вариант</button></div>
+
+        <h3>Проверка конфигурации</h3>
+        <div id="configCheck" class="form-row">
+            <button id="configValidate" type="button">Проверить конфигурацию</button>
+            <button id="configCreateVariant" class="primary" type="button">Создать вариант</button>
+        </div>
         <div id="configCheckBadge"></div>
         <div id="configIssues"></div>
+
+        <h3>Варианты исполнения</h3>
         <div id="configVariants"></div>
         <div id="configVariantDocs"></div>
+
         <h3>Заказ</h3>
         <form id="orderForm" class="form-row">
             <input id="orderNumber" placeholder="Номер создаётся автоматически" readonly title="Номер заказа создаётся автоматически">
@@ -265,6 +249,56 @@
         </div>
         <div id="orderLines"></div>
         <div id="ordersList"></div>
+
+        <details class="config-settings">
+            <summary>Настройка шаблона: правила и библиотека правил</summary>
+
+            <h4>Правила конфигурации</h4>
+            <form id="configRuleForm" class="config-rule-form">
+                <label for="configRuleName">Название правила</label>
+                <input id="configRuleName" placeholder="Например, допустимая ширина" required>
+                <div class="config-rule-modes">
+                    <label><input type="radio" name="configRuleMode" value="simple" checked> Простое условие</label>
+                    <label><input type="radio" name="configRuleMode" value="complex"> Сложное выражение</label>
+                </div>
+                <div id="configRuleConditions"></div>
+                <div id="configComplexEditor" hidden></div>
+                <label for="configRuleDescription">Рекомендация при нарушении (необязательно)</label>
+                <textarea id="configRuleDescription" rows="2" placeholder="Что посоветовать пользователю, если правило нарушено"></textarea>
+                <div class="form-row">
+                    <button id="configRuleSubmit" class="primary" type="submit">Добавить правило</button>
+                    <button id="configRuleCancelEdit" type="button" hidden>Отменить изменение</button>
+                </div>
+            </form>
+            <div id="configRules"></div>
+
+            <h4>Правила по умолчанию</h4>
+            <p class="hint">Общая библиотека базовых правил совместимости. Примените выбранные правила к шаблону текущего изделия — они скопируются в его правила с проверкой на параметры и слоты. Колонка «Требования» показывает, какие ключи слотов и параметров должны быть заведены в шаблоне (ключи в правилах и в «Позиции сборки (слоты)» должны совпадать).</p>
+            <div class="form-row">
+                <button id="configApplyDefaultRules" type="button">Применить к шаблону</button>
+                <button id="configAddDefaultRule" type="button">Добавить правило в библиотеку</button>
+            </div>
+            <div id="configDefaultRules"></div>
+            <form id="configDefaultRuleForm" class="config-rule-form" hidden>
+                <label for="configDefaultRuleName">Название</label>
+                <input id="configDefaultRuleName" required>
+                <label for="configDefaultRuleDescription">Рекомендация при нарушении</label>
+                <textarea id="configDefaultRuleDescription" rows="2"></textarea>
+                <label>Условия правила</label>
+                <div class="form-row">
+                    <label class="inline-label">Связать условия:
+                        <select id="configDefaultJoin"><option value="and">И</option><option value="or">ИЛИ</option></select>
+                    </label>
+                    <button type="button" id="configDefaultAddCondition">Добавить условие</button>
+                </div>
+                <div id="configDefaultConditions"></div>
+                <p class="hint">Параметры и позиции берутся из изделия, выбранного в «Изделие:». В библиотеку сохраняются ключи этих параметров и позиций.</p>
+                <div class="form-row">
+                    <button class="primary" type="submit">Сохранить в библиотеку</button>
+                    <button id="configCancelDefaultRule" type="button">Отмена</button>
+                </div>
+            </form>
+        </details>
     </section>
 
     <!-- ======================= СПРАВОЧНИКИ ======================= -->
@@ -291,6 +325,8 @@
                 <option value="enum">Перечисление</option>
             </select>
             <select id="parameterUnitSelect"></select>
+            <input id="parameterMin" type="number" step="any" placeholder="Мин" title="Минимальное допустимое значение">
+            <input id="parameterMax" type="number" step="any" placeholder="Макс" title="Максимальное допустимое значение">
             <label class="inline-label"><input type="checkbox" id="parameterRequired"> Обязательный</label>
             <input id="parameterGroup" placeholder="Группа параметров">
             <select id="parameterOverrides" title="Переопределение параметра родительского класса"><option value="">— Не переопределяет —</option></select>
@@ -552,11 +588,11 @@
     <article id="orderPrintDocument" aria-label="Печатная форма заказа"></article>
 
     <script src="{% static 'js/common.js' %}?v=202611080037"></script>
-    <script src="{% static 'js/home.js' %}?v=202611080326"></script>
+    <script src="{% static 'js/home.js' %}?v=202612110300"></script>
     <script src="{% static 'js/bom.js' %}?v=202611072219"></script>
     <script src="{% static 'js/route.js' %}?v=202611210700"></script>
-    <script src="{% static 'js/configurator.js' %}?v=202612070630"></script>
-    <script src="{% static 'js/refs.js' %}?v=202612070630"></script>
+    <script src="{% static 'js/configurator.js' %}?v=202612110430"></script>
+    <script src="{% static 'js/refs.js' %}?v=202612110620"></script>
     <script src="{% static 'js/refs_process.js' %}?v=202611180001"></script>
     <script>
         window.addEventListener('load', function () {

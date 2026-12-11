@@ -11,6 +11,7 @@ from core.models import (
     Unit,
     ProductParameterValue,
     ParameterDefinition,
+    ParameterNumericConstraint,
     BomChange,
     BomItem,
     OperationClass,
@@ -209,6 +210,91 @@ def add_product(name, category_id, sku, price, supplier, weight_gram,
     new_product.save()
     _apply_class_parameter_defaults(new_product)
     return new_product
+
+def import_classifier(payload):
+    """Импорт классификатора и изделий из внешней системы.
+
+    Ожидает {"nodes": [...], "products": [...]}. Узлы перечисляются от корня к потомкам:
+    parent_external_id ссылается на узел этого же файла, parent_node_id — на существующий.
+    Изделия ссылаются на узел через node_external_id или node_id.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("Ожидается объект JSON с полями nodes и products")
+    nodes = payload.get("nodes") or []
+    products = payload.get("products") or []
+    if not isinstance(nodes, list) or not isinstance(products, list):
+        raise ValueError("Поля nodes и products должны быть массивами")
+    if not nodes and not products:
+        raise ValueError("Нет данных для импорта")
+
+    created_nodes, created_products = [], []
+    nodes_by_external = {}
+    with transaction.atomic():
+        for item in nodes:
+            if not isinstance(item, dict):
+                raise ValueError("Каждый класс должен быть объектом")
+            external_id = str(item.get("external_id") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if not external_id or not name:
+                raise ValueError("У класса обязательны external_id и name")
+            if external_id in nodes_by_external:
+                raise ValueError(f"Повторный external_id класса: {external_id}")
+
+            parent_id = None
+            parent_external = str(item.get("parent_external_id") or "").strip()
+            if parent_external:
+                parent = nodes_by_external.get(parent_external)
+                if parent is None:
+                    raise ValueError(f"Класс {external_id}: родитель {parent_external} "
+                                     "должен быть объявлен выше в файле")
+                parent_id = parent.id
+            if item.get("parent_node_id") not in (None, ""):
+                parent_id = int(item["parent_node_id"])
+                if not ClassifierNode.objects.filter(pk=parent_id).exists():
+                    raise ValueError(f"Класс с id {parent_id} не найден")
+
+            base_unit_id = item.get("base_unit_id")
+            base_unit_id = None if base_unit_id in (None, "") else int(base_unit_id)
+            node = add_category(name, parent_id, item.get("unit"), base_unit_id)
+            nodes_by_external[external_id] = node
+            created_nodes.append({"external_id": external_id, "id": node.id, "name": node.name})
+
+        for item in products:
+            if not isinstance(item, dict):
+                raise ValueError("Каждое изделие должно быть объектом")
+            name = str(item.get("name") or "").strip()
+            if not name:
+                raise ValueError("У изделия обязательно имя")
+            node = None
+            node_external = str(item.get("node_external_id") or "").strip()
+            if node_external:
+                node = nodes_by_external.get(node_external)
+                if node is None:
+                    raise ValueError(f"Изделие «{name}»: узел {node_external} не объявлен в файле")
+            elif item.get("node_id") not in (None, ""):
+                node_id = int(item["node_id"])
+                if not ClassifierNode.objects.filter(pk=node_id).exists():
+                    raise ValueError(f"Изделие «{name}»: класс с id {node_id} не найден")
+                node = ClassifierNode.objects.get(pk=node_id)
+            if node is None:
+                raise ValueError(f"Изделие «{name}»: не указан класс")
+
+            product = add_product(
+                name=name,
+                category_id=node.id,
+                sku=item.get("sku"),
+                price=int(item.get("price") or 0),
+                supplier=str(item.get("supplier") or ""),
+                weight_gram=int(item.get("weight_gram") or 0),
+                designation=item.get("designation"),
+                product_type_code=item.get("product_type_code") or "purchased",
+                unit_id=item.get("unit_id"),
+            )
+            created_products.append({"id": product.id, "name": product.name,
+                                     "designation": product.designation})
+
+    return {"nodes": created_nodes, "products": created_products}
+
 
 "Значения параметров по умолчанию для новых товаров веток «Сырьё и материалы», «Полуфабрикаты», «Наборы»"
 _CLASS_PARAMETER_DEFAULTS = {
@@ -590,6 +676,19 @@ def enum_definitions_for_class_tree(classifier_node_id):
         .order_by("classifier_node_id", "id"))
 
     return enum_defs
+
+"ближайшее перечисление вверх по дереву классов (для параметра-перечисления)"
+def nearest_enum_definition(classifier_node_id):
+    node_id = classifier_node_id
+    seen = set()
+    while node_id is not None and node_id not in seen:
+        seen.add(node_id)
+        ed = EnumDefinition.objects.filter(classifier_node_id=node_id).first()
+        if ed:
+            return ed
+        node = ClassifierNode.objects.filter(id=node_id).first()
+        node_id = node.parent_id if node else None
+    return None
 
 "заполнение таблицы атрибутов product_attribute_values"
 def assign_enum_value_to_product(product_id, enum_value_id=None):
@@ -1096,16 +1195,25 @@ def find_products_with_params_and_attrs(classifier_node_id):
                 "id": pd.id,
                 "name": pd.name,
                 "value_type": pd.value_type,
+                "param_group": pd.param_group,
+                "is_required": pd.is_required,
+                "min_value": None,
+                "max_value": None,
                 "unit": {
                     "id": pd.unit_id,
                     "name": pd.unit.name if pd.unit else None,
                     "symbol": pd.unit.symbol if pd.unit else None,
                 }
             }
-            if pd.value_type == "enum":
-                enum_definition = EnumDefinition.objects.filter(
-                    classifier_node_id=pd.classifier_node_id
+            if pd.value_type in ("int", "real"):
+                constraint = ParameterNumericConstraint.objects.filter(
+                    parameter_definition_id=pd.id
                 ).first()
+                if constraint:
+                    parameter_data["min_value"] = float(constraint.min_value)
+                    parameter_data["max_value"] = float(constraint.max_value)
+            if pd.value_type == "enum":
+                enum_definition = nearest_enum_definition(pd.classifier_node_id)
                 parameter_data["enum_values"] = [
                     {
                         "id": value.id,

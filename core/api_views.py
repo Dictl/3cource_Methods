@@ -11,7 +11,8 @@ from core.models import (
     ParameterDefinition, ProductParameterValue, ParameterNumericConstraint,
     Unit, UnitDimension, ConfigurationTemplate, ConfigurationRule,
     ConfigurationFunction, ConfigurationVariant, CustomerOrder, CustomerOrderLine,
-    ConfigurationSlot, ConfigurationVariantComponent, ConfigurationDefaultRule
+    ConfigurationSlot, ConfigurationVariantComponent, ConfigurationDefaultRule,
+    ConstraintFunction, ConstraintArgument
 )
 from django.db import connection, DatabaseError, transaction
 from django.views.decorators.csrf import csrf_exempt
@@ -81,6 +82,7 @@ from .service import (
     calc_cost,
     save_configuration_slots,
     get_effective_class_parameters,
+    import_classifier,
 )
 from .service import (
     get_routable_products, get_routes, get_route_details,
@@ -191,10 +193,68 @@ def _configuration_slots_map(product_id):
     }
 
 
+def _constant_text(constant):
+    if constant is None:
+        return ""
+    if constant.value_type == "int":
+        return str(constant.value_int)
+    if constant.value_type == "real":
+        return format(constant.value_real.normalize(), "f").replace(".", ",")
+    if constant.value_type == "str":
+        return constant.value_str or ""
+    if constant.value_type == "bool":
+        return "да" if constant.value_bool else "нет"
+    if constant.value_type == "list":
+        return ", ".join(str(value) for value in (constant.value_list or []))
+    return ""
+
+
+def _constraint_arguments_data(product_id, rules):
+    """Аргументы правил из нормализованных таблиц FUN_COMP1/ARG_FUN1/CONST111."""
+    rule_ids = [rule["id"] for rule in rules]
+    result = {rule_id: [] for rule_id in rule_ids}
+    functions = {row.id: row.source_id for row in
+                 ConstraintFunction.objects.filter(source="rule", source_id__in=rule_ids)}
+    if not functions:
+        return result
+    arguments = (ConstraintArgument.objects.filter(function_id__in=list(functions))
+                 .select_related("constant", "parameter_definition")
+                 .order_by("function_id", "position_no"))
+    slots = {slot["key"]: slot for slot in _configuration_slots_data(product_id)}
+    template = ConfigurationTemplate.objects.filter(product_id=product_id).first()
+    template_labels = {item.get("key"): item.get("label") or item.get("key")
+                       for item in (template.parameters if template else [])}
+    param_ids = [argument.parameter_definition_id for argument in arguments if argument.parameter_definition_id]
+    param_names = {row.id: row.name for row in ParameterDefinition.objects.filter(id__in=param_ids)}
+    for argument in arguments:
+        if argument.argument_kind == "param":
+            label = template_labels.get(argument.param_key, argument.param_key or "")
+        elif argument.argument_kind == "slot_param":
+            slot = slots.get(argument.slot_key)
+            slot_label = slot["label"] if slot else (argument.slot_key or "")
+            label = f"{slot_label}.{param_names.get(argument.parameter_definition_id, '')}".rstrip(".")
+        elif argument.argument_kind == "const":
+            label = _constant_text(argument.constant)
+        elif argument.argument_kind == "total_weight":
+            label = "Вес сборки"
+        elif argument.argument_kind == "call":
+            label = "вызов функции"
+        else:
+            label = argument.param_key or ""
+        result[functions[argument.function_id]].append({
+            "position_no": argument.position_no, "path": argument.path,
+            "kind": argument.argument_kind, "label": label,
+        })
+    return result
+
+
 @require_http_methods(["GET"])
 def api_configuration(request, product_id):
     template = ConfigurationTemplate.objects.filter(product_id=product_id).first()
     rules = list(ConfigurationRule.objects.filter(product_id=product_id).values("id", "name", "expression", "description"))
+    arguments = _constraint_arguments_data(product_id, rules)
+    for rule in rules:
+        rule["arguments"] = arguments[rule["id"]]
     functions = list(ConfigurationFunction.objects.order_by("id").values("id", "name", "arguments", "return_type", "expression"))
     return JsonResponse({"ok": True, "data": {
         "template": template.parameters if template else [],
@@ -388,29 +448,43 @@ def api_save_configuration_template(request):
     try:
         payload = _parse_json(request)
         product_id = int(payload["product_id"])
-        Product.objects.get(pk=product_id)
-        parameters = payload["parameters"]
-        if not isinstance(parameters, list):
-            raise ValueError("Параметры должны быть списком")
-        keys = set()
-        for parameter in parameters:
-            if not isinstance(parameter, dict) or not parameter.get("key") or not parameter.get("label"):
-                raise ValueError("У каждого параметра должны быть ключ и название")
-            if parameter["key"] in keys:
-                raise ValueError("Ключи параметров должны быть уникальны")
-            if parameter.get("type") not in ("number", "integer", "text", "enum", "boolean"):
-                raise ValueError("Неизвестный тип параметра")
-            if parameter["type"] == "enum" and not isinstance(parameter.get("choices"), list):
-                raise ValueError("Для перечисления задайте список вариантов")
-            if "required" in parameter and not isinstance(parameter["required"], bool):
-                raise ValueError("Признак обязательности параметра должен быть логическим")
-            if "group" in parameter and (not isinstance(parameter["group"], str) or not parameter["group"].strip()):
-                raise ValueError("Группа параметра должна быть непустой строкой")
-            keys.add(parameter["key"])
-        ConfigurationTemplate.objects.update_or_create(product_id=product_id, defaults={"parameters": parameters})
-        if "slots" in payload:
-            save_configuration_slots(product_id, payload["slots"])
-        return JsonResponse({"ok": True, "data": {"parameters": parameters, "slots": _configuration_slots_data(product_id)}})
+        product = Product.objects.get(pk=product_id)
+        if not product.product_type.can_have_bom:
+            raise ValueError("Конфигуратор допустим только для изделий, у которых может быть состав (деталь, сборка, комплект, комплекс)")
+        if ClassifierNode.objects.filter(parent_id=product.classifier_node_id).exists():
+            raise ValueError("Конфигуратор создаётся только для изделия в терминальном классе")
+        parameters = payload.get("parameters")
+        slots = payload.get("slots")
+        if parameters is None and slots is None:
+            raise ValueError("Передайте параметры и/или слоты шаблона")
+        if parameters is not None:
+            if not isinstance(parameters, list):
+                raise ValueError("Параметры должны быть списком")
+            keys = set()
+            for parameter in parameters:
+                if not isinstance(parameter, dict) or not parameter.get("key") or not parameter.get("label"):
+                    raise ValueError("У каждого параметра должны быть ключ и название")
+                if parameter["key"] in keys:
+                    raise ValueError("Ключи параметров должны быть уникальны")
+                if parameter.get("type") not in ("number", "integer", "text", "enum", "boolean"):
+                    raise ValueError("Неизвестный тип параметра")
+                if parameter["type"] == "enum" and not isinstance(parameter.get("choices"), list):
+                    raise ValueError("Для перечисления задайте список вариантов")
+                if "required" in parameter and not isinstance(parameter["required"], bool):
+                    raise ValueError("Признак обязательности параметра должен быть логическим")
+                if "group" in parameter and (not isinstance(parameter["group"], str) or not parameter["group"].strip()):
+                    raise ValueError("Группа параметра должна быть непустой строкой")
+                keys.add(parameter["key"])
+            ConfigurationTemplate.objects.update_or_create(product_id=product_id, defaults={"parameters": parameters})
+        elif not ConfigurationTemplate.objects.filter(product_id=product_id).exists():
+            raise ValueError("Сначала сохраните шаблон параметров изделия")
+        if slots is not None:
+            save_configuration_slots(product_id, slots)
+        template = ConfigurationTemplate.objects.filter(product_id=product_id).first()
+        return JsonResponse({"ok": True, "data": {
+            "parameters": template.parameters if template else [],
+            "slots": _configuration_slots_data(product_id),
+        }})
     except (ValueError, TypeError, KeyError, Product.DoesNotExist, DatabaseError) as e:
         return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
 
@@ -751,23 +825,67 @@ def api_configuration_default_rule_detail(request, rule_id):
     return JsonResponse({"ok": True})
 
 
+def _rule_slot_keys(expression):
+    """Слоты, на которые ссылается правило, и параметры, по которым можно определить класс слота."""
+    result = {}
+    def walk(node):
+        if isinstance(node, dict):
+            slot_param = node.get("slot_param")
+            if isinstance(slot_param, dict) and slot_param.get("slot") and slot_param.get("param_id") is not None:
+                result.setdefault(str(slot_param["slot"]), set()).add(int(slot_param["param_id"]))
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+    walk(expression)
+    return result
+
+
+def _ensure_rule_slots(product_id, defaults):
+    """Создаёт недостающие слоты, определяя их класс по параметрам из правил."""
+    existing = set(ConfigurationSlot.objects.filter(product_id=product_id).values_list("key", flat=True))
+    position = ConfigurationSlot.objects.filter(product_id=product_id).count()
+    created = []
+    for default in defaults:
+        for key, param_ids in _rule_slot_keys(default.expression).items():
+            if key in existing:
+                continue
+            node_ids = set(ParameterDefinition.objects.filter(id__in=param_ids)
+                           .values_list("classifier_node_id", flat=True))
+            if len(node_ids) != 1:
+                raise ValueError("Нельзя автоматически создать слот «%s»: правило ссылается на параметры разных классов" % key)
+            node = ClassifierNode.objects.get(id=node_ids.pop())
+            ConfigurationSlot.objects.create(
+                product_id=product_id, key=key, label=node.name,
+                classifier_node_id=node.id, is_required=True, quantity=1, position_no=position)
+            position += 1
+            existing.add(key)
+            created.append({"key": key, "label": node.name})
+    return created
+
+
 "Привязка правил по умолчанию к шаблону: копирование с проверкой на параметры и слоты изделия"
 @require_http_methods(["POST"])
 def api_apply_default_rules(request):
     try:
         payload = _parse_json(request)
         product_id = int(payload["product_id"])
-        if not ConfigurationTemplate.objects.filter(product_id=product_id).exists():
-            raise ValueError("Сначала сохраните шаблон параметров изделия")
         rule_ids = payload.get("rule_ids")
-        defaults = ConfigurationDefaultRule.objects.order_by("id")
+        defaults = list(ConfigurationDefaultRule.objects.order_by("id"))
         if rule_ids is not None:
-            defaults = defaults.filter(id__in=rule_ids)
-        parameter_types = _configuration_parameter_types(product_id)
-        functions = _configuration_function_map()
-        slots = _configuration_slots_map(product_id)
+            selected = {int(rule_id) for rule_id in rule_ids}
+            defaults = [rule for rule in defaults if rule.id in selected]
         created = []
+        created_slots = []
         with transaction.atomic():
+            # Пустому изделию шаблон и недостающие слоты создаются сразу по правилам библиотеки.
+            if defaults:
+                ConfigurationTemplate.objects.get_or_create(product_id=product_id, defaults={"parameters": []})
+                created_slots = _ensure_rule_slots(product_id, defaults)
+            parameter_types = _configuration_parameter_types(product_id)
+            functions = _configuration_function_map()
+            slots = _configuration_slots_map(product_id)
             for default in defaults:
                 if ConfigurationRule.objects.filter(product_id=product_id, name__iexact=default.name).exists():
                     continue
@@ -782,7 +900,7 @@ def api_apply_default_rules(request):
                     product_id=product_id, name=default.name,
                     expression=default.expression, description=default.description)
                 created.append({"id": rule.id, "name": rule.name})
-        return JsonResponse({"ok": True, "data": {"created": created}})
+        return JsonResponse({"ok": True, "data": {"created": created, "created_slots": created_slots}})
     except (ValueError, TypeError, KeyError, DatabaseError) as e:
         return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
 
@@ -985,6 +1103,12 @@ def _serialize_parameter_definition(pd):
                 [pd.id],
             )
             result["allowed_enum_value_ids"] = [r[0] for r in cursor.fetchall()]
+            cursor.execute("SELECT effective_enum_allowed(%s)", [pd.id])
+            result["effective_enum_value_ids"] = cursor.fetchone()[0] or []
+            result["parent_enum_value_ids"] = []
+            if pd.overrides_id:
+                cursor.execute("SELECT effective_enum_allowed(%s)", [pd.overrides_id])
+                result["parent_enum_value_ids"] = cursor.fetchone()[0] or []
         result["enum_values"] = [
             _serialize_enum_value(value)
             for value in EnumValue.objects.filter(
@@ -1118,6 +1242,18 @@ def api_add_category(request):
         )
     except ValueError as e:
         return _json_error(str(e))
+
+
+@require_http_methods(["POST"])
+def api_import_classifier(request):
+    """Импорт классификатора и изделий из внешней системы (extend-прецедент)."""
+    try:
+        return JsonResponse({"ok": True, "data": import_classifier(_parse_json(request))})
+    except (ValueError, TypeError) as e:
+        return _json_error(str(e))
+    except DatabaseError as e:
+        return _json_error(_db_message(e))
+
 
 "Добавление нового продукта (product) в категорию. Нельзя добавить к нетерминальному узлу"
 @require_http_methods(["POST"])
@@ -1937,7 +2073,7 @@ def api_create_parameter_constraint(request):
         return _json_error(str(e))
 
 "Обновить существующее ограничение (min/max) для числового параметра (parameter_definition_id)"
-@require_http_methods(["POST"])
+@require_http_methods(["POST", "PUT"])
 @csrf_exempt
 def api_update_parameter_constraint(request):
     """
@@ -2001,6 +2137,9 @@ def api_parameter_enum_allowed(request, param_def_id):
         return _json_error("Параметр не найден", 404)
     if pd.value_type != "enum":
         return _json_error("Допустимые значения задаются только для перечислений")
+    if request.method == "POST" and pd.overrides_id is None:
+        return _json_error("У базового параметра допустимы все значения перечисления; "
+                           "сужайте набор в переопределении дочернего класса")
     if request.method == "GET":
         with connection.cursor() as cursor:
             cursor.execute(

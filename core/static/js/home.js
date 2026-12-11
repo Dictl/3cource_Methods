@@ -527,9 +527,45 @@ function parameterInputHtml(param, current) {
     if (type === 'int' || type === 'real') {
         var step = type === 'int' ? '1' : '0.01';
         var numberValue = current === null || current === undefined ? '' : current;
-        return '<input name="value" type="number" min="0" step="' + step + '" value="' + escapeHtml(numberValue) + '">';
+        var hasRange = param.max_value !== null && param.max_value !== undefined;
+        var minAttr = hasRange ? param.min_value : 0;
+        var maxAttr = hasRange ? ' max="' + param.max_value + '"' : '';
+        return '<input name="value" type="number" min="' + minAttr + '"' + maxAttr
+            + ' step="' + step + '" value="' + escapeHtml(numberValue) + '">';
     }
     return '<input name="value" value="' + escapeHtml(current === null || current === undefined ? '' : current) + '">';
+}
+
+// Раскладывает элементы по param_group; «Прочее» — всегда последней.
+function groupParametersByName(items, getGroup) {
+    var groups = {}, order = [];
+    items.forEach(function (item) {
+        var name = (getGroup(item) || '').trim() || 'Прочее';
+        if (!groups[name]) { groups[name] = []; order.push(name); }
+        groups[name].push(item);
+    });
+    order.sort(function (a, b) {
+        if (a === 'Прочее') return 1;
+        if (b === 'Прочее') return -1;
+        return a.localeCompare(b, 'ru');
+    });
+    return order.map(function (name) { return { name: name, items: groups[name] }; });
+}
+
+// Опции select с группировкой по param_group и подсказкой диапазона.
+function parameterGroupedOptions(items) {
+    return groupParametersByName(items, function (p) { return p.param_group; }).map(function (group) {
+        return '<optgroup label="' + escapeHtml(group.name) + '">'
+            + group.items.map(function (p) {
+                var range = (p.max_value !== null && p.max_value !== undefined)
+                    ? ' data-min="' + p.min_value + '" data-max="' + p.max_value + '"'
+                    : '';
+                return '<option value="' + p.id + '" data-type="' + p.value_type + '" data-enum-values="'
+                    + escapeHtml(JSON.stringify(p.enum_values || [])) + '"' + range + '>'
+                    + escapeHtml(p.name) + (p.is_required ? ' *' : '') + '</option>';
+            }).join('')
+            + '</optgroup>';
+    }).join('');
 }
 
 function parameterCurrentValue(p) {
@@ -581,15 +617,13 @@ function renderProductCard(product, extra, availableParameters, availableEnums, 
     }
 
     if (missingParameters.length) {
+        var firstMissing = groupParametersByName(missingParameters, function (p) { return p.param_group; })[0].items[0];
         html += '<form id="productParameterCreateForm" data-product-id="' + product.id + '" class="form-row">'
             + '<select name="parameter_definition_id" required>'
-            + missingParameters.map(function (p) {
-                return '<option value="' + p.id + '" data-type="' + p.value_type + '" data-enum-values="'
-                    + escapeHtml(JSON.stringify(p.enum_values || [])) + '">' + escapeHtml(p.name) + '</option>';
-            }).join('')
+            + parameterGroupedOptions(missingParameters)
             + '</select>'
             + '<span class="parameter-create-field">'
-            + parameterInputHtml(missingParameters[0], null)
+            + parameterInputHtml(firstMissing, null)
             + '</span>'
             + '<button type="submit">Добавить параметр</button>'
             + '</form>';
@@ -597,19 +631,25 @@ function renderProductCard(product, extra, availableParameters, availableEnums, 
 
     html += '<h3>Параметры</h3>';
     if ((extra.parameters || []).length) {
+        var parameterGroups = groupParametersByName(extra.parameters, function (p) {
+            return p.parameter_definition.param_group;
+        });
         html += '<div class="table-wrap"><table class="refs-table product-params-table"><thead><tr>'
             + '<th>Параметр</th><th>Значение</th><th>Ед. изм.</th><th class="action-cell">Действия</th>'
             + '</tr></thead><tbody>';
-        (extra.parameters || []).forEach(function (p) {
-            html += '<tr class="parameter-edit" data-product-id="' + product.id + '" data-ppv-id="' + p.id
-                + '" data-type="' + p.parameter_definition.value_type + '">'
-                + '<td>' + escapeHtml(p.parameter_definition.name) + '</td>'
-                + '<td class="num">' + parameterInputHtml(p.parameter_definition, parameterCurrentValue(p)) + '</td>'
-                + '<td class="num">' + escapeHtml(p.parameter_definition.unit ? p.parameter_definition.unit.symbol || '' : '') + '</td>'
-                + '<td class="action-cell">'
-                + staffOnly('<button type="button" class="save-parameter-btn">Сохранить</button>'
-                    + '<button type="button" class="danger delete-parameter-btn" data-ppv-id="' + p.id + '">Удалить</button>')
-                + '</td></tr>';
+        parameterGroups.forEach(function (group) {
+            html += '<tr class="param-group-row"><td colspan="4">' + escapeHtml(group.name) + '</td></tr>';
+            group.items.forEach(function (p) {
+                html += '<tr class="parameter-edit" data-product-id="' + product.id + '" data-ppv-id="' + p.id
+                    + '" data-type="' + p.parameter_definition.value_type + '">'
+                    + '<td>' + escapeHtml(p.parameter_definition.name) + '</td>'
+                    + '<td class="num">' + parameterInputHtml(p.parameter_definition, parameterCurrentValue(p)) + '</td>'
+                    + '<td class="num">' + escapeHtml(p.parameter_definition.unit ? p.parameter_definition.unit.symbol || '' : '') + '</td>'
+                    + '<td class="action-cell">'
+                    + staffOnly('<button type="button" class="save-parameter-btn">Сохранить</button>'
+                        + '<button type="button" class="danger delete-parameter-btn" data-ppv-id="' + p.id + '">Удалить</button>')
+                    + '</td></tr>';
+            });
         });
         html += '</tbody></table></div>';
     } else {
@@ -881,6 +921,33 @@ document.getElementById('openProductSearchBtn').onclick = function () {
     loadProductSearchCategories();
 };
 document.getElementById('closeProductSearchPanel').onclick = function () { productSearchPanel.hidden = true; };
+
+// Импорт классификатора из внешней системы: JSON-файл {nodes: [...], products: [...]}
+var importClassifierBtn = document.getElementById('importClassifierBtn');
+var importClassifierFile = document.getElementById('importClassifierFile');
+if (importClassifierBtn && importClassifierFile) {
+    importClassifierBtn.onclick = function () {
+        importClassifierFile.value = '';
+        importClassifierFile.click();
+    };
+    importClassifierFile.onchange = function () {
+        var file = importClassifierFile.files && importClassifierFile.files[0];
+        if (!file) return;
+        file.text().then(function (text) {
+            var payload;
+            try {
+                payload = JSON.parse(text);
+            } catch (e) {
+                showMessage('Файл не является корректным JSON', 'error');
+                return;
+            }
+            apiRequest('/api/categories/import/', 'POST', payload).then(function (data) {
+                showMessage('Импортировано классов: ' + data.nodes.length + ', изделий: ' + data.products.length);
+                return loadTree();
+            }).catch(function (err) { showMessage(err.message, 'error'); });
+        });
+    };
+}
 productSearchCategory.onchange = loadProductSearchParameters;
 document.getElementById('productSearchForm').addEventListener('submit', function (e) {
     e.preventDefault();
@@ -947,9 +1014,13 @@ document.addEventListener('change', function (e) {
     if (e.target.name === 'parameter_definition_id' && e.target.closest('#productParameterCreateForm')) {
         var parameterForm = e.target.closest('#productParameterCreateForm');
         var parameterOption = e.target.options[e.target.selectedIndex];
+        var minData = parameterOption.getAttribute('data-min');
+        var maxData = parameterOption.getAttribute('data-max');
         parameterForm.querySelector('.parameter-create-field').innerHTML = parameterInputHtml({
             value_type: parameterOption.getAttribute('data-type'),
-            enum_values: JSON.parse(parameterOption.getAttribute('data-enum-values') || '[]')
+            enum_values: JSON.parse(parameterOption.getAttribute('data-enum-values') || '[]'),
+            min_value: minData === null ? null : Number(minData),
+            max_value: maxData === null ? null : Number(maxData)
         }, null);
         return;
     }

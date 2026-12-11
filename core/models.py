@@ -354,6 +354,51 @@ class ConfigurationVariant(models.Model):
         db_table = 'configuration_variant'
 
 
+class ConstraintFunction(models.Model):
+    source = models.CharField(max_length=16)
+    source_id = models.IntegerField()
+    product = models.ForeignKey('Product', models.DO_NOTHING, blank=True, null=True)
+    name = models.TextField()
+    return_type = models.CharField(max_length=16)
+    description = models.TextField(default='', blank=True)
+
+    class Meta:
+        managed = False
+        db_table = 'constraint_function'
+        unique_together = (('source', 'source_id'),)
+
+
+class ConstraintConstant(models.Model):
+    function = models.ForeignKey(ConstraintFunction, models.DO_NOTHING, related_name='constants')
+    value_type = models.CharField(max_length=8)
+    value_int = models.IntegerField(blank=True, null=True)
+    value_real = models.DecimalField(max_digits=20, decimal_places=6, blank=True, null=True)
+    value_str = models.TextField(blank=True, null=True)
+    value_bool = models.BooleanField(blank=True, null=True)
+    value_list = models.JSONField(blank=True, null=True)
+
+    class Meta:
+        managed = False
+        db_table = 'constraint_constant'
+
+
+class ConstraintArgument(models.Model):
+    function = models.ForeignKey(ConstraintFunction, models.DO_NOTHING, related_name='arguments')
+    position_no = models.IntegerField()
+    path = models.TextField()
+    argument_kind = models.CharField(max_length=16)
+    param_key = models.TextField(blank=True, null=True)
+    slot_key = models.TextField(blank=True, null=True)
+    parameter_definition = models.ForeignKey(ParameterDefinition, models.DO_NOTHING, blank=True, null=True)
+    called_function = models.ForeignKey(ConfigurationFunction, models.DO_NOTHING, blank=True, null=True)
+    constant = models.ForeignKey(ConstraintConstant, models.DO_NOTHING, blank=True, null=True)
+
+    class Meta:
+        managed = False
+        db_table = 'constraint_argument'
+        unique_together = (('function', 'path'),)
+
+
 class CustomerOrder(models.Model):
     number = models.TextField(unique=True)
     organization = models.TextField()
