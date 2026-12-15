@@ -140,6 +140,7 @@ function showBomProduct(productId) {
     loadBomTree();
     // Расчёт зависит от списка классов, поэтому запускаем после его загрузки
     loadBomClasses().then(loadBomCalc).catch(loadBomCalc);
+    loadBomRelations();
     loadBomChanges();
 }
 
@@ -167,23 +168,23 @@ function loadBomTree() {
                 return;
             }
 
-            var html = '<div class="table-wrap"><table><thead><tr>'
-                + '<th>Компонент</th><th>Обозначение</th><th>Тип</th><th>Норма</th><th>Норма на 1</th><th>Ед. изм.</th><th>Действие</th>'
+            var html = '<div class="table-wrap"><table class="bom-table"><thead><tr>'
+                + '<th>Компонент</th><th>Обозначение</th><th>Тип</th><th>Количество компонента</th><th>На количество изделий</th><th>Ед. изм.</th><th class="action-cell">Действие</th>'
                 + '</tr></thead><tbody>';
 
             rows.forEach(function (r) {
                 // поля ввода стоят в своих ячейках, но принадлежат форме строки через атрибут form
                 var formId = 'bom-form-' + r.id;
-                var unitSelect = '<select name="unit_id" form="' + formId + '">'
+                var unitSelect = '<select name="unit_id" class="bom-cell-input bom-unit" form="' + formId + '">'
                     + unitOptions.replace('value="' + r.unit_id + '"', 'value="' + r.unit_id + '" selected') + '</select>';
                 html += '<tr>'
                     + '<td>' + escapeHtml(r.component_name || '—') + (r.is_base ? ' <span class="badge">из базы</span>' : '') + '</td>'
                     + '<td>' + escapeHtml(r.component_designation || '—') + '</td>'
                     + '<td>' + productTypeName(r.product_type_code) + '</td>'
-                    + '<td><input type="number" name="quantity" form="' + formId + '" min="0.001" step="any" value="' + Number(r.quantity || 0) + '"></td>'
-                    + '<td><input type="number" name="per_quantity" form="' + formId + '" min="0.001" step="any" value="' + Number(r.per_quantity || 1) + '"></td>'
+                    + '<td><input type="number" name="quantity" class="bom-cell-input bom-qty" form="' + formId + '" min="0.001" step="any" value="' + Number(r.quantity || 0) + '"></td>'
+                    + '<td><input type="number" name="per_quantity" class="bom-cell-input bom-per-qty" form="' + formId + '" min="0.001" step="any" value="' + Number(r.per_quantity || 1) + '"></td>'
                     + '<td>' + unitSelect + '</td>'
-                    + '<td><form id="' + formId + '" class="bom-item-form" data-bom-item-id="' + r.id + '"><button type="submit" class="small">Сохранить</button>'
+                    + '<td class="action-cell"><form id="' + formId + '" class="bom-item-form" data-bom-item-id="' + r.id + '"><button type="submit" class="small">Сохранить</button>'
                     + '<button type="button" class="small danger bom-delete-btn" data-bom-item-id="' + r.id + '">Удалить</button></form></td>'
                     + '</tr>';
             });
@@ -203,7 +204,7 @@ function loadBomTree() {
                     },
                     { title: 'Обозначение', render: function (row) { return escapeHtml(row.designation || '—'); } },
                     { title: 'Тип', render: function (row) { return productTypeName(row.product_type_code); } },
-                    { title: 'Норма', num: true, render: function (row) { return formatNumber(row.norm) + ' ' + escapeHtml(row.norm_unit); } },
+                    { title: 'Норма на единицу родителя', num: true, render: function (row) { return formatNumber(row.norm) + ' ' + escapeHtml(row.norm_unit); } },
                     { title: 'На 1 изделие', num: true, render: function (row) { return formatNumber(row.total_quantity) + ' ' + escapeHtml(row.total_unit); } }
                 ], treeRows, '');
                 box.innerHTML += treeHint;
@@ -260,44 +261,145 @@ function loadBomCalc() {
         });
 }
 
-// ---------- 4. История изменений ----------
+// ---------- 3.2 Связи изделия: базовая версия, модификации, где используется ----------
 
-function loadBomChanges() {
-    var box = document.getElementById('bomChanges');
-    var logBox = document.getElementById('bomChangeLog');
-    if (logBox) logBox.innerHTML = '<p class="muted">Загрузка...</p>';
+function loadBomRelations() {
+    var box = document.getElementById('bomModRelations');
+    if (!box || !bomProductId) return;
+    box.innerHTML = '<p class="muted">Загрузка...</p>';
 
-    apiRequest('/api/bom/' + bomProductId + '/changes/')
-        .then(function (rows) {
-            box.innerHTML = renderTable([
-                { title: '№', num: true, render: function (r) { return r.change_no; } },
-                { title: 'Описание', render: function (r) { return escapeHtml(r.description); } },
-                { title: 'Автор', render: function (r) { return escapeHtml(r.author); } },
-                { title: 'Дата', render: function (r) { return r.created_at ? new Date(r.created_at).toLocaleString('ru-RU') : '—'; } }
-            ], rows, 'Изменений пока не было');
+    apiRequest('/api/bom/' + bomProductId + '/relations/')
+        .then(function (data) {
+            var html = '';
+            if (data.base) {
+                var baseLabel = (data.base.designation ? data.base.designation + ' — ' : '') + data.base.name;
+                html += '<p class="bom-base-link">Базовая версия: <a href="#bom/' + data.base.id + '">'
+                    + escapeHtml(baseLabel) + '</a></p>';
+            }
+
+            html += '<h5>Модификации на основе изделия</h5>';
+            var mods = data.modifications || [];
+            if (mods.length) {
+                html += '<div class="table-wrap"><table><thead><tr>'
+                    + '<th>Обозначение</th><th>Название</th><th>Действие</th></tr></thead><tbody>';
+                mods.forEach(function (m) {
+                    html += '<tr><td>' + escapeHtml(m.designation || '—') + '</td>'
+                        + '<td>' + escapeHtml(m.name) + '</td>'
+                        + '<td><a href="#bom/' + m.id + '">Открыть</a></td></tr>';
+                });
+                html += '</tbody></table></div>';
+            } else {
+                html += '<p class="muted">Модификаций на основе этого изделия пока нет.</p>';
+            }
+
+            html += '<h5>Где используется изделие</h5>';
+            var used = data.used_in || [];
+            if (used.length) {
+                html += '<div class="table-wrap"><table><thead><tr>'
+                    + '<th>Обозначение</th><th>Изделие</th><th>Действие</th></tr></thead><tbody>';
+                used.forEach(function (u) {
+                    html += '<tr><td>' + escapeHtml(u.designation || '—') + '</td>'
+                        + '<td>' + escapeHtml(u.name) + '</td>'
+                        + '<td><a href="#bom/' + u.id + '">Открыть</a></td></tr>';
+                });
+                html += '</tbody></table></div>';
+            } else {
+                html += '<p class="muted">Изделие не входит в состав других изделий.</p>';
+            }
+
+            box.innerHTML = html;
         })
         .catch(function (err) {
             box.innerHTML = '<p class="muted">' + escapeHtml(err.message) + '</p>';
         });
+}
 
-    if (!logBox) return;
+// ---------- 4. История изменений ----------
 
-    apiRequest('/api/bom/' + bomProductId + '/change-log/')
-        .then(function (rows) {
-            logBox.innerHTML = renderTable([
-                { title: 'Изменение', num: true, render: function (r) { return r.change_no || '—'; } },
-                { title: 'Компонент', render: function (r) { return escapeHtml(r.component_name || ('id=' + r.component_id)); } },
-                { title: 'Операция', render: function (r) { return bomOperationName(r.operation); } },
-                { title: 'Норма', num: true, render: function (r) { return bomLogValue(r, 'quantity', ''); } },
-                { title: 'Норма на 1', num: true, render: function (r) { return bomLogValue(r, 'per_quantity', ''); } },
-                { title: 'Ед. изм.', render: function (r) { return bomLogValue(r, 'unit', 'symbol'); } },
-                { title: 'Из базы', render: function (r) { return bomLogBool(r.old_is_base, r.new_is_base); } },
-                { title: 'Автор', render: function (r) { return escapeHtml(r.changed_by || '—'); } },
-                { title: 'Когда', render: function (r) { return r.changed_at ? new Date(r.changed_at).toLocaleString('ru-RU') : '—'; } }
-            ], rows, 'Правок состава пока не было');
+// Одна общая таблица: изменения + их детализация по позициям состава
+function renderBomHistory(changes, logRows) {
+    var logsByChange = {};
+    logRows.forEach(function (r) {
+        if (r.change_id === null || r.change_id === undefined) return;
+        var key = String(r.change_id);
+        (logsByChange[key] = logsByChange[key] || []).push(r);
+    });
+
+    var known = {};
+    var rowsHtml = '';
+    var total = 0;
+
+    changes.forEach(function (ch) {
+        known[String(ch.id)] = true;
+        var entries = logsByChange[String(ch.id)] || [];
+        if (!entries.length) entries = [null];
+        var span = entries.length;
+        entries.forEach(function (e, idx) {
+            total++;
+            rowsHtml += '<tr>';
+            if (idx === 0) {
+                rowsHtml += '<td class="num" rowspan="' + span + '">' + ch.change_no + '</td>';
+                rowsHtml += '<td rowspan="' + span + '">' + escapeHtml(ch.description) + '</td>';
+            }
+            if (e) {
+                rowsHtml += '<td>' + escapeHtml(e.component_name || ('id=' + e.component_id)) + '</td>'
+                    + '<td>' + bomOperationName(e.operation) + '</td>'
+                    + '<td class="num">' + bomLogValue(e, 'quantity', '') + '</td>'
+                    + '<td class="num">' + bomLogValue(e, 'per_quantity', '') + '</td>'
+                    + '<td>' + bomLogValue(e, 'unit', 'symbol') + '</td>'
+                    + '<td>' + bomLogBool(e.old_is_base, e.new_is_base) + '</td>';
+            } else {
+                rowsHtml += '<td>—</td><td>—</td><td class="num">—</td><td class="num">—</td><td>—</td><td>—</td>';
+            }
+            if (idx === 0) {
+                rowsHtml += '<td rowspan="' + span + '">' + escapeHtml(ch.author || '—') + '</td>';
+                rowsHtml += '<td rowspan="' + span + '">'
+                    + (ch.created_at ? new Date(ch.created_at).toLocaleString('ru-RU') : '—') + '</td>';
+            }
+            rowsHtml += '</tr>';
+        });
+    });
+
+    // Правки без привязанной записи изменения (например, старые ручные записи)
+    logRows.forEach(function (e) {
+        if (e.change_id !== null && e.change_id !== undefined && known[String(e.change_id)]) return;
+        total++;
+        rowsHtml += '<tr>'
+            + '<td class="num">' + (e.change_no || '—') + '</td>'
+            + '<td>—</td>'
+            + '<td>' + escapeHtml(e.component_name || ('id=' + e.component_id)) + '</td>'
+            + '<td>' + bomOperationName(e.operation) + '</td>'
+            + '<td class="num">' + bomLogValue(e, 'quantity', '') + '</td>'
+            + '<td class="num">' + bomLogValue(e, 'per_quantity', '') + '</td>'
+            + '<td>' + bomLogValue(e, 'unit', 'symbol') + '</td>'
+            + '<td>' + bomLogBool(e.old_is_base, e.new_is_base) + '</td>'
+            + '<td>' + escapeHtml(e.changed_by || '—') + '</td>'
+            + '<td>' + (e.changed_at ? new Date(e.changed_at).toLocaleString('ru-RU') : '—') + '</td>'
+            + '</tr>';
+    });
+
+    if (!total) return '<p class="muted">Изменений пока не было</p>';
+
+    return '<div class="table-wrap"><table class="bom-history-table"><thead><tr>'
+        + '<th>№</th><th>Описание изменения</th><th>Компонент</th><th>Операция</th>'
+        + '<th>Кол-во компонента</th><th>На кол-во изделий</th><th>Ед. изм.</th><th>Из базы</th>'
+        + '<th>Автор</th><th>Дата</th></tr></thead><tbody>' + rowsHtml + '</tbody></table></div>';
+}
+
+function loadBomChanges() {
+    var box = document.getElementById('bomChanges');
+    if (!box) return;
+    box.innerHTML = '<p class="muted">Загрузка...</p>';
+
+    Promise.all([
+        apiRequest('/api/bom/' + bomProductId + '/changes/'),
+        apiRequest('/api/bom/' + bomProductId + '/change-log/')
+    ])
+        .then(function (results) {
+            box.innerHTML = renderBomHistory(results[0] || [], results[1] || []);
         })
         .catch(function (err) {
-            logBox.innerHTML = '<p class="muted">' + escapeHtml(err.message) + '</p>';
+            box.innerHTML = '<p class="muted">' + escapeHtml(err.message) + '</p>';
         });
 }
 
@@ -364,6 +466,7 @@ document.getElementById('bomAddItemForm').addEventListener('submit', function (e
             bomItemPerQuantity.value = 1;
             loadBomTree();
             loadBomCalc();
+            loadBomChanges();
             showMessage('Компонент добавлен в состав', 'success');
         })
         .catch(function (err) {
@@ -384,9 +487,10 @@ document.addEventListener('submit', function (e) {
     };
     apiRequest('/api/bom/items/update/', 'PUT', payload)
         .then(function () {
-            showMessage('Норма компонента обновлена', 'success');
+            showMessage('Строка состава сохранена', 'success');
             loadBomTree();
             loadBomCalc();
+            loadBomChanges();
         })
         .catch(function (err) {
             showMessage(err.message, 'error');
@@ -403,6 +507,7 @@ document.addEventListener('click', function (e) {
             showMessage('Компонент удалён из состава', 'success');
             loadBomTree();
             loadBomCalc();
+            loadBomChanges();
         })
         .catch(function (err) {
             showMessage(err.message, 'error');
@@ -432,6 +537,7 @@ document.getElementById('bomModForm').addEventListener('submit', function (e) {
     })
         .then(function (product) {
             e.target.reset();
+            loadBomRelations();
             return loadBomProducts().then(function () {
                 location.hash = 'bom/' + product.id;
                 showMessage('Создана модификация «' + product.name + '»', 'success');
@@ -442,18 +548,3 @@ document.getElementById('bomModForm').addEventListener('submit', function (e) {
         });
 });
 
-document.getElementById('bomChangeForm').addEventListener('submit', function (e) {
-    e.preventDefault();
-    apiRequest('/api/bom/changes/register/', 'POST', {
-        product_id: bomProductId,
-        description: document.getElementById('changeDescription').value
-    })
-        .then(function (change) {
-            e.target.reset();
-            showMessage('Зарегистрировано изменение №' + change.change_no, 'success');
-            loadBomChanges();
-        })
-        .catch(function (err) {
-            showMessage(err.message, 'error');
-        });
-});

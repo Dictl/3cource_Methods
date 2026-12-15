@@ -405,6 +405,8 @@ class CustomerOrder(models.Model):
     contact = models.TextField()
     contact_info = models.TextField()
     due_date = models.DateField(null=True, blank=True)
+    status = models.CharField(max_length=16, default='new')
+    user_id = models.IntegerField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

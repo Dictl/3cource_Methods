@@ -3,6 +3,9 @@
 var nodesData = [];           // все вершины дерева (с полем level)
 var selectedCategoryId = null;
 var expandedNodeIds = {};
+var currentProductId = null;     // id открытой карточки товара (вместо списка)
+var productClassNodeId = null;   // класс открытого товара (куда вернуться, если список ещё не открыт)
+var productsForKit = null;       // все изделия для выбора позиций спецификации набора
 
 var treeContainer = document.getElementById('treeContainer');
 var contentContainer = document.getElementById('contentContainer');
@@ -79,10 +82,12 @@ function loadBaseUnits() {
         // Повторно применяем настройки товара,
         // если категория и режим уже выбраны
         if (
-            document.getElementById('type_product').checked &&
+            (document.getElementById('type_product').checked ||
+                document.getElementById('type_kit').checked) &&
             parentSelect.value
         ) {
             applyProductDefaults(Number(parentSelect.value));
+            toggleProductFields();
         }
     });
 }
@@ -297,7 +302,16 @@ function getDescendantsIds(rootId) {
 
 function loadCategory(categoryId) {
     selectedCategoryId = categoryId;
+    currentProductId = null;
+    productClassNodeId = null;
     productCard.innerHTML = '';
+    productCard.hidden = true;
+    contentContainer.hidden = false;
+    if (location.hash.indexOf('#product/') === 0) {
+        try {
+            history.replaceState(null, '', location.pathname + location.search + '#catalog');
+        } catch (e) {}
+    }
     clearMessage();
     renderTree();
 
@@ -326,7 +340,7 @@ function renderCategory(data) {
         html += '<p class="muted">В этой категории нет товаров</p>';
     } else {
         html += '<div class="table-wrap"><table><thead><tr>'
-            + '<th>Название</th><th>Обозначение</th><th>Тип</th><th>Цена, руб</th><th>Поставщик</th><th>Вес, г</th><th></th>'
+            + '<th>Название</th><th>Обозначение</th><th>Тип</th><th>Цена, руб</th><th>Поставщик</th><th>Вес, г</th><th class="action-cell"></th>'
             + '</tr></thead><tbody>';
         data.products.forEach(function (p) {
             html += '<tr class="clickable product-row" data-id="' + p.id + '">'
@@ -336,7 +350,7 @@ function renderCategory(data) {
                 + '<td class="num">' + formatNumber(p.price) + '</td>'
                 + '<td>' + escapeHtml(p.supplier) + '</td>'
                 + '<td class="num">' + formatNumber(p.weight_gram) + '</td>'
-                + '<td><button type="button" class="small danger delete-product-btn" data-id="' + p.id
+                + '<td class="action-cell"><button type="button" class="small danger delete-product-btn" data-id="' + p.id
                 + '" data-name="' + escapeHtml(p.name) + '" title="Удалить">&#10005;</button></td>'
                 + '</tr>';
         });
@@ -368,7 +382,7 @@ function renderCategorySearch(data, type) {
 function loadProductSearchCategories() {
     var html = '<option value="">Все классы</option>';
     nodesData.forEach(function (n) {
-        html += '<option value="' + n.id + '">' + new Array(n.level + 1).join('   ') + escapeHtml(n.name) + '</option>';
+        html += '<option value="' + n.id + '">' + escapeHtml(n.name) + '</option>';
     });
     productSearchCategory.innerHTML = html;
 }
@@ -424,7 +438,7 @@ function renderProductSearchResults(products) {
         html += '<p class="muted">Изделия не найдены</p>';
     } else {
         html += '<div class="table-wrap"><table><thead><tr>'
-            + '<th>Название</th><th>Обозначение</th><th>Тип</th><th>Цена, руб</th><th>Поставщик</th><th>Вес, г</th><th></th>'
+            + '<th>Название</th><th>Обозначение</th><th>Тип</th><th>Цена, руб</th><th>Поставщик</th><th>Вес, г</th><th class="action-cell"></th>'
             + '</tr></thead><tbody>';
         products.forEach(function (p) {
             html += '<tr class="clickable product-row" data-id="' + p.id + '">'
@@ -434,7 +448,7 @@ function renderProductSearchResults(products) {
                 + '<td class="num">' + formatNumber(p.price) + '</td>'
                 + '<td>' + escapeHtml(p.supplier) + '</td>'
                 + '<td class="num">' + formatNumber(p.weight_gram) + '</td>'
-                + '<td><button type="button" class="small danger delete-product-btn" data-id="' + p.id
+                + '<td class="action-cell"><button type="button" class="small danger delete-product-btn" data-id="' + p.id
                 + '" data-name="' + escapeHtml(p.name) + '" title="Удалить">&#10005;</button></td>'
                 + '</tr>';
         });
@@ -474,6 +488,28 @@ function runSearch(type) {
 
 // ---------- Карточка товара ----------
 
+function openProductFromList(productId) {
+    var target = 'product/' + productId;
+    if (location.hash.replace('#', '') === target) {
+        loadProductCard(productId);
+    } else {
+        location.hash = target;
+    }
+}
+
+// Возврат от карточки к списку товаров категории
+function closeProductCard() {
+    var classId = productClassNodeId;
+    currentProductId = null;
+    productClassNodeId = null;
+    productCard.innerHTML = '';
+    productCard.hidden = true;
+    contentContainer.hidden = false;
+    if (!selectedCategoryId && classId) {
+        loadCategory(classId);
+    }
+}
+
 function loadProductCard(productId) {
     apiRequest('/api/products/' + productId + '/')
         .then(function (product) {
@@ -500,7 +536,8 @@ function loadProductCard(productId) {
 }
 
 function isStaff() {
-    return document.body.classList.contains('staff');
+    if (typeof isSuperuser === 'function') return isSuperuser();
+    return document.body.classList.contains('superuser');
 }
 
 // Не-администратору сервер изменения запрещает — не показываем ему кнопки
@@ -593,40 +630,32 @@ function renderProductCard(product, extra, availableParameters, availableEnums, 
         + '<dt>Поставщик</dt><dd>' + escapeHtml(product.supplier) + '</dd>'
         + '<dt>Вес</dt><dd>' + formatNumber(product.weight_gram) + ' г</dd>';
     if (product.base_product_id) {
+        var baseProductName = product.base_product_name || 'базовое изделие';
         html += '<dt>Модификация от</dt><dd><a href="#" class="open-product" data-id="' + product.base_product_id
-            + '">изделия id=' + product.base_product_id + '</a></dd>';
+            + '">' + escapeHtml(baseProductName) + '</a></dd>';
     }
     html += '</dl>';
-    html += '<h3>Редактирование изделия</h3>'
-        + '<form id="productEditForm" class="form-row" data-id="' + product.id + '">'
-        + '<label>Название <input name="name" value="' + escapeHtml(product.name) + '" required></label>'
-        + '<label>Обозначение <input name="designation" value="' + escapeHtml(product.designation || '') + '"></label>'
-        + '<label>SKU <input name="sku" value="' + escapeHtml(product.sku || '') + '"></label>'
-        + '<label>Цена <input name="price" type="number" min="0" value="' + product.price + '"></label>'
-        + '<label>Поставщик <input name="supplier" value="' + escapeHtml(product.supplier || '') + '"></label>'
-        + '<label>Вес, г <input name="weight_gram" type="number" min="0" value="' + product.weight_gram + '"></label>'
-        + '<button type="submit">Сохранить изделие</button></form>';
+    if (isStaff()) {
+        html += '<h3>Редактирование изделия</h3>'
+            + '<form id="productEditForm" class="form-row" data-id="' + product.id + '">'
+            + '<label>Название <input name="name" value="' + escapeHtml(product.name) + '" required></label>'
+            + '<label>Обозначение <input name="designation" value="' + escapeHtml(product.designation || '') + '"></label>'
+            + '<label>SKU <input name="sku" value="' + escapeHtml(product.sku || '') + '"></label>'
+            + '<label>Цена <input name="price" type="number" min="0" value="' + product.price + '"></label>'
+            + '<label>Поставщик <input name="supplier" value="' + escapeHtml(product.supplier || '') + '"></label>'
+            + '<label>Вес, г <input name="weight_gram" type="number" min="0" value="' + product.weight_gram + '"></label>'
+            + '<button type="submit">Сохранить изделие</button></form>';
+    }
 
     var canHaveBom = ['part', 'assembly', 'kit', 'complex'].indexOf(product.product_type) !== -1;
+    html += '<p class="refs-link-row"><button type="button" class="primary" data-go-to-order="' + product.id
+        + '">Перейти к заказу &rarr;</button></p>';
     if (canHaveBom) {
         html += '<p><a href="#bom/' + product.id + '">Открыть спецификацию (состав) &rarr;</a>'
             + '<br><a href="#route/' + product.id + '">Открыть маршрут (техпроцесс) &rarr;</a></p>';
     } else {
         html += '<p class="hint">Это ' + productTypeName(product.product_type).toLowerCase()
             + ' &mdash; у него нет своего состава, оно само входит в состав других изделий.</p>';
-    }
-
-    if (missingParameters.length) {
-        var firstMissing = groupParametersByName(missingParameters, function (p) { return p.param_group; })[0].items[0];
-        html += '<form id="productParameterCreateForm" data-product-id="' + product.id + '" class="form-row">'
-            + '<select name="parameter_definition_id" required>'
-            + parameterGroupedOptions(missingParameters)
-            + '</select>'
-            + '<span class="parameter-create-field">'
-            + parameterInputHtml(firstMissing, null)
-            + '</span>'
-            + '<button type="submit">Добавить параметр</button>'
-            + '</form>';
     }
 
     html += '<h3>Параметры</h3>';
@@ -646,8 +675,8 @@ function renderProductCard(product, extra, availableParameters, availableEnums, 
                     + '<td class="num">' + parameterInputHtml(p.parameter_definition, parameterCurrentValue(p)) + '</td>'
                     + '<td class="num">' + escapeHtml(p.parameter_definition.unit ? p.parameter_definition.unit.symbol || '' : '') + '</td>'
                     + '<td class="action-cell">'
-                    + staffOnly('<button type="button" class="save-parameter-btn">Сохранить</button>'
-                        + '<button type="button" class="danger delete-parameter-btn" data-ppv-id="' + p.id + '">Удалить</button>')
+                    + staffOnly('<button type="button" class="save-parameter-btn primary">Сохранить</button>'
+                        + '<button type="button" class="small danger delete-parameter-btn" data-ppv-id="' + p.id + '" title="Удалить параметр" aria-label="Удалить параметр">&#10005;</button>')
                     + '</td></tr>';
             });
         });
@@ -655,6 +684,27 @@ function renderProductCard(product, extra, availableParameters, availableEnums, 
     } else {
         html += '<p class="muted">Значения параметров не заданы</p>';
     }
+
+    // Добавление параметра — такая же строка под таблицей, как у характеристик
+    if (missingParameters.length) {
+        var firstMissing = groupParametersByName(missingParameters, function (p) { return p.param_group; })[0].items[0];
+        html += '<form id="productParameterCreateForm" data-product-id="' + product.id + '" class="form-row">'
+            + '<select name="parameter_definition_id" required>'
+            + parameterGroupedOptions(missingParameters)
+            + '</select>'
+            + '<span class="parameter-create-field">'
+            + parameterInputHtml(firstMissing, null)
+            + '</span>'
+            + '<button type="submit">Добавить параметр</button>'
+            + '</form>';
+    } else if ((availableParameters || []).length) {
+        html += '<p class="muted">Все параметры класса уже заданы</p>';
+    } else {
+        html += '<p class="hint">Для класса изделия не задано ни одного параметра &mdash; добавить параметр нельзя. '
+            + 'Параметры класса задаются во вкладке «Справочники».</p>';
+    }
+    html += '<p class="refs-link-row"><button type="button" class="link-button" data-open-refs="refs-sec-params">'
+        + 'Параметры класса &mdash; в «Справочники» &rarr;</button></p>';
 
     // Характеристика — это значение перечисления из справочника, закреплённое за изделием.
     html += '<h3>Характеристики</h3>';
@@ -670,7 +720,7 @@ function renderProductCard(product, extra, availableParameters, availableEnums, 
                 + '<td class="num">' + (composition === null || composition === undefined
                     ? '—' : formatNumber(composition) + ' ' + escapeHtml(a.enum_definition.unit_symbol || '')) + '</td>'
                 + '<td class="action-cell">'
-                + staffOnly('<button type="button" class="danger delete-attribute-btn" data-attribute-id="' + a.id + '">Удалить</button>')
+                + staffOnly('<button type="button" class="small danger delete-attribute-btn" data-attribute-id="' + a.id + '" title="Удалить характеристику" aria-label="Удалить характеристику">&#10005;</button>')
                 + '</td></tr>';
         });
         html += '</tbody></table></div>';
@@ -694,13 +744,29 @@ function renderProductCard(product, extra, availableParameters, availableEnums, 
                 return '<option value="' + v.id + '">' + formatEnumValue(v) + '</option>';
             }).join('')
             + '</select>'
-            + '<input name="new_value" placeholder="Своё значение (необязательно)">'
+            + '<input name="new_value" placeholder="Своё значение" title="Необязательно: если заполнить, значение добавится в перечисление">'
             + '<button type="submit">Добавить характеристику</button>'
             + '</form>';
     }
+    html += '<p class="refs-link-row"><button type="button" class="link-button" data-open-refs="refs-sec-enums">'
+        + 'Перечисления и значения &mdash; в «Справочники» &rarr;</button></p>';
 
-    productCard.innerHTML = html;
-    productCard.scrollIntoView();
+    var categoryName = '';
+    if (selectedCategoryId && getNodeById(selectedCategoryId)) {
+        categoryName = getNodeById(selectedCategoryId).name;
+    }
+    var backText = categoryName ? ('К списку: ' + escapeHtml(categoryName)) : 'К списку товаров';
+    productCard.innerHTML = '<p class="back-row"><button type="button" class="link-button" id="backToProductsBtn">'
+        + '<span class="back-arrow" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"'
+        + ' stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/>'
+        + '<path d="M11 6l-6 6 6 6"/></svg></span>' + backText + '</button></p>' + html;
+    currentProductId = product.id;
+    productClassNodeId = product.classifier_node_id;
+    productCard.hidden = false;
+    contentContainer.hidden = true;
+    if (productSearchPanel) productSearchPanel.hidden = true;
+    document.title = 'Карточка изделия — ' + BASE_TITLE;
+    productCard.scrollIntoView({ block: 'start' });
 }
 // ---------- Окна добавления / перемещения ----------
 
@@ -718,8 +784,7 @@ function closeModals() {
 function fillNodeSelects() {
     var options = '';
     nodesData.forEach(function (n) {
-        var indent = new Array(n.level + 1).join('   ');
-        options += '<option value="' + n.id + '">' + indent + escapeHtml(n.name) + '</option>';
+        options += '<option value="' + n.id + '">' + escapeHtml(n.name) + '</option>';
     });
 
     parentSelect.innerHTML = '<option value="">— Корень —</option>' + options;
@@ -727,21 +792,124 @@ function fillNodeSelects() {
     moveNodeSelect.innerHTML = '<option value="">— Выберите —</option>' + options;
 
     if (selectedCategoryId) parentSelect.value = selectedCategoryId;
+    if (typeof updateKitSpecVisibility === 'function') updateKitSpecVisibility();
+}
+
+function getAddMode() {
+    if (document.getElementById('type_kit').checked) return 'kit';
+    if (document.getElementById('type_product').checked) return 'product';
+    return 'category';
+}
+
+function isProductAddMode() {
+    return getAddMode() !== 'category';
+}
+
+function loadProductsForKit() {
+    if (productsForKit) return Promise.resolve(productsForKit);
+    return apiRequest('/api/products/').then(function (list) {
+        productsForKit = list || [];
+        return productsForKit;
+    });
+}
+
+function fillKitComponentSelect(select) {
+    var selected = select.value;
+    var html = '<option value="">— Выберите изделие —</option>';
+    (productsForKit || []).forEach(function (p) {
+        html += '<option value="' + p.id + '" data-unit-id="' + (p.unit_id || '')
+            + '" data-name="' + escapeHtml(p.name) + '">'
+            + escapeHtml(p.name) + ' (' + productTypeName(p.product_type).toLowerCase() + ')</option>';
+    });
+    select.innerHTML = html;
+    if (selected) select.value = selected;
+}
+
+function fillKitComponentSelects() {
+    document.querySelectorAll('#kitSpecRows .kit-component').forEach(fillKitComponentSelect);
+}
+
+function addKitSpecRow() {
+    var rows = document.getElementById('kitSpecRows');
+    if (!rows) return null;
+    var row = document.createElement('div');
+    row.className = 'kit-spec-row';
+    row.innerHTML = '<select class="kit-component" required aria-label="Изделие в составе набора"></select>'
+        + '<input type="number" class="kit-qty" min="0.001" step="any" value="1" required aria-label="Количество">'
+        + '<button type="button" class="small danger kit-row-remove" title="Удалить позицию" aria-label="Удалить позицию">&#10005;</button>';
+    rows.appendChild(row);
+    var select = row.querySelector('.kit-component');
+    if (productsForKit) {
+        fillKitComponentSelect(select);
+    } else {
+        loadProductsForKit().then(function () {
+            fillKitComponentSelects();
+        }).catch(function (err) {
+            showMessage(err.message, 'error');
+        });
+    }
+    return row;
+}
+
+function resetKitSpecRows() {
+    var rows = document.getElementById('kitSpecRows');
+    if (rows) rows.innerHTML = '';
+}
+
+function setParentCategoryDisabled(disabled) {
+    parentSelect.disabled = !!disabled;
+    parentSelect.setAttribute('aria-disabled', disabled ? 'true' : 'false');
+    var field = parentSelect.closest('.field');
+    if (field) field.classList.toggle('field-locked', !!disabled);
+}
+
+function updateKitSpecVisibility() {
+    var isProduct = isProductAddMode();
+    var typeSel = document.getElementById('product_type');
+    var isKit = isProduct && typeSel.value === 'kit';
+    var specField = document.getElementById('kit_spec_field');
+    if (specField) specField.hidden = !isKit;
+
+    // У набора родительская категория всегда «Наборы» и не меняется
+    if (isKit) {
+        setDefaultKitParent();
+        setParentCategoryDisabled(true);
+    } else {
+        setParentCategoryDisabled(false);
+    }
+
+    if (isKit) {
+        var rows = document.getElementById('kitSpecRows');
+        if (rows && !rows.querySelector('.kit-spec-row')) addKitSpecRow();
+        loadProductsForKit().then(fillKitComponentSelects).catch(function (err) {
+            showMessage(err.message, 'error');
+        });
+    }
 }
 
 function toggleProductFields() {
-
-    var isProduct =
-        document.getElementById('type_product').checked;
+    var mode = getAddMode();
+    var isProduct = mode !== 'category';
+    var typeSel = document.getElementById('product_type');
+    var typeField = document.getElementById('product_type_field');
 
     document.getElementById('product_fields').hidden = !isProduct;
-
     document.getElementById('unit_field').hidden = isProduct;
 
-    // Если выбран товар, применяем настройки категории
+    // Если выбран товар или набор — применяем настройки категории
     if (isProduct && parentSelect.value) {
         applyProductDefaults(Number(parentSelect.value));
     }
+    if (mode === 'kit') {
+        typeSel.value = 'kit';
+    }
+    if (typeField) typeField.hidden = (mode === 'kit');
+
+    var titles = { category: 'Добавить категорию', product: 'Добавить товар', kit: 'Добавить набор' };
+    var titleEl = document.getElementById('addModalTitle');
+    if (titleEl) titleEl.textContent = titles[mode] || 'Добавить вершину';
+
+    updateKitSpecVisibility();
 }
 
 function toggleMoveType() {
@@ -786,9 +954,76 @@ function afterChange(message, type) {
     });
 }
 
+// Последовательно добавляет позиции спецификации только что созданного набора
+function addKitSpecItems(kitId, specRows) {
+    var result = { added: 0, errors: [] };
+    var chain = Promise.resolve();
+    specRows.forEach(function (row) {
+        chain = chain.then(function () {
+            return apiRequest('/api/bom/items/create/', 'POST', {
+                parent_product_id: kitId,
+                component_id: row.componentId,
+                quantity: row.quantity,
+                per_quantity: 1,
+                unit_id: row.unitId
+            })
+                .then(function () { result.added += 1; })
+                .catch(function (err) { result.errors.push(row.name + ': ' + err.message); });
+        });
+    });
+    return chain.then(function () { return result; });
+}
+
 addForm.addEventListener('submit', function (e) {
     e.preventDefault();
-    var isProduct = document.getElementById('type_product').checked;
+    var mode = getAddMode();
+    var isProduct = mode !== 'category';
+    var typeSel = document.getElementById('product_type');
+    var isKit = isProduct && typeSel.value === 'kit';
+    var specRows = [];
+
+    if (isKit) {
+        var rowEls = Array.prototype.slice.call(document.querySelectorAll('#kitSpecRows .kit-spec-row'));
+        if (!rowEls.length) {
+            showMessage('Добавьте хотя бы одну позицию в спецификацию набора', 'error');
+            return;
+        }
+        var seenComponents = {};
+        for (var i = 0; i < rowEls.length; i++) {
+            var sel = rowEls[i].querySelector('.kit-component');
+            var qty = rowEls[i].querySelector('.kit-qty');
+            if (!sel.value) {
+                markFieldError(sel, 'Выберите изделие');
+                sel.focus();
+                return;
+            }
+            var q = Number(qty.value);
+            if (!q || q <= 0) {
+                markFieldError(qty, 'Количество должно быть больше нуля');
+                qty.focus();
+                return;
+            }
+            if (seenComponents[sel.value]) {
+                markFieldError(sel, 'Это изделие уже добавлено в спецификацию');
+                sel.focus();
+                return;
+            }
+            seenComponents[sel.value] = true;
+            var opt = sel.options[sel.selectedIndex];
+            var unitId = opt.getAttribute('data-unit-id') || findUnitIdBySymbol('шт');
+            if (!unitId) {
+                showMessage('У выбранного изделия не задана единица измерения', 'error');
+                return;
+            }
+            specRows.push({
+                componentId: parseInt(sel.value, 10),
+                quantity: qty.value,
+                unitId: parseInt(unitId, 10),
+                name: opt.getAttribute('data-name') || opt.textContent
+            });
+        }
+    }
+
     var payload = {
         name: document.getElementById('name').value,
         parent_id: parentSelect.value || null
@@ -796,46 +1031,44 @@ addForm.addEventListener('submit', function (e) {
     var url = '/api/categories/add/';
 
     if (isProduct) {
-
         url = '/api/products/add/';
-
-        payload.sku =
-            document.getElementById('sku').value || null;
-
-        payload.designation =
-            document.getElementById('designation').value || null;
-
-        payload.product_type =
-            document.getElementById('product_type').value;
-
-        payload.unit_id =
-            document.getElementById('product_unit_id').value
-                ? Number(document.getElementById('product_unit_id').value)
-                : null;
-
-        payload.price =
-            document.getElementById('price').value || 0;
-
-        payload.supplier =
-            document.getElementById('supplier').value;
-
-        payload.weight_gram =
-            document.getElementById('weight_gram').value || 0;
-
+        payload.sku = document.getElementById('sku').value || null;
+        payload.designation = document.getElementById('designation').value || null;
+        payload.product_type = mode === 'kit' ? 'kit' : typeSel.value;
+        payload.unit_id = document.getElementById('product_unit_id').value
+            ? Number(document.getElementById('product_unit_id').value)
+            : null;
+        payload.price = document.getElementById('price').value || 0;
+        payload.supplier = document.getElementById('supplier').value;
+        payload.weight_gram = document.getElementById('weight_gram').value || 0;
     } else {
-
-        payload.unit =
-            document.getElementById('unit').value || null;
-
-        payload.base_unit_id =
-            baseUnitSelect.value || null;
+        payload.unit = document.getElementById('unit').value || null;
+        payload.base_unit_id = baseUnitSelect.value || null;
     }
 
     apiRequest(url, 'POST', payload)
-        .then(function () {
-            addForm.reset();
-            toggleProductFields();
-            return afterChange('Добавлено');
+        .then(function (created) {
+            var finish = function (message, type) {
+                addForm.reset();
+                resetKitSpecRows();
+                toggleProductFields();
+                if (isProduct && payload.parent_id) {
+                    selectedCategoryId = parseInt(payload.parent_id, 10);
+                }
+                return afterChange(message, type);
+            };
+            if (isKit && created && created.id) {
+                return addKitSpecItems(created.id, specRows).then(function (specResult) {
+                    var msg = 'Набор создан';
+                    if (specResult.added) msg += ', позиций в спецификации: ' + specResult.added;
+                    var reloaded = finish(msg);
+                    if (specResult.errors.length) {
+                        showMessage('Набор создан, но не все позиции добавились: ' + specResult.errors.join('; '), 'error');
+                    }
+                    return reloaded;
+                });
+            }
+            return finish(mode === 'kit' ? 'Набор создан' : 'Добавлено');
         })
         .catch(function (err) {
             showMessage(err.message, 'error');
@@ -896,6 +1129,13 @@ document.getElementById('tab-catalog').addEventListener('click', function (e) {
     } else if (t.closest('.search-btn')) {
         e.preventDefault();
         runSearch(t.closest('.search-btn').getAttribute('data-type'));
+    } else if (t.closest('#backToProductsBtn')) {
+        e.preventDefault();
+        if (location.hash.indexOf('#product/') === 0) {
+            location.hash = 'catalog';
+        } else {
+            closeProductCard();
+        }
     } else if (t.closest('.node-link')) {
         e.preventDefault();
         loadCategory(parseInt(t.closest('.node-link').getAttribute('data-id'), 10));
@@ -906,13 +1146,19 @@ document.getElementById('tab-catalog').addEventListener('click', function (e) {
         var btn = t.closest('.delete-product-btn');
         deleteItem('product', parseInt(btn.getAttribute('data-id'), 10), btn.getAttribute('data-name'));
     } else if (t.closest('.product-row')) {
-        loadProductCard(parseInt(t.closest('.product-row').getAttribute('data-id'), 10));
+        openProductFromList(parseInt(t.closest('.product-row').getAttribute('data-id'), 10));
+    } else if (t.closest('[data-go-to-order]')) {
+        e.preventDefault();
+        var orderBtn = t.closest('[data-go-to-order]');
+        if (typeof openOrderForProduct === 'function') {
+            openOrderForProduct(parseInt(orderBtn.getAttribute('data-go-to-order'), 10));
+        }
     } else if (t.closest('.open-product')) {
         e.preventDefault();
-        loadProductCard(parseInt(t.closest('.open-product').getAttribute('data-id'), 10));
+        openProductFromList(parseInt(t.closest('.open-product').getAttribute('data-id'), 10));
     } else if (t.closest('.product-search-result')) {
         e.preventDefault();
-        loadProductCard(parseInt(t.closest('.product-search-result').getAttribute('data-id'), 10));
+        openProductFromList(parseInt(t.closest('.product-search-result').getAttribute('data-id'), 10));
     }
 });
 
@@ -967,15 +1213,24 @@ document.getElementById('productSearchForm').addEventListener('submit', function
             return;
         }
         var field = type === 'int' ? 'value_int' : 'value_real';
-        var min = row.querySelector('.filter-min').value;
-        var max = row.querySelector('.filter-max').value;
-        var allowedMin = Number(row.querySelector('.filter-min').getAttribute('min'));
-        if ((min !== '' && Number(min) < allowedMin) || (max !== '' && Number(max) < allowedMin)) {
+        var minEl = row.querySelector('.filter-min');
+        var maxEl = row.querySelector('.filter-max');
+        var min = minEl.value;
+        var max = maxEl.value;
+        var allowedMin = Number(minEl.getAttribute('min'));
+        if (min !== '' && Number(min) < allowedMin) {
             invalidRange = true;
+            markFieldError(minEl, 'Значение не может быть меньше ' + allowedMin);
+            return;
+        }
+        if (max !== '' && Number(max) < allowedMin) {
+            invalidRange = true;
+            markFieldError(maxEl, 'Значение не может быть меньше ' + allowedMin);
             return;
         }
         if (min !== '' && max !== '' && Number(min) > Number(max)) {
             invalidRange = true;
+            markFieldError(maxEl, 'Максимум не может быть меньше минимума');
             return;
         }
         if (min !== '') {
@@ -990,7 +1245,8 @@ document.getElementById('productSearchForm').addEventListener('submit', function
         }
     });
     if (invalidRange) {
-        showMessage('Минимальное значение не может быть больше максимального', 'error');
+        var badField = document.querySelector('#productSearchFilters .field-invalid');
+        if (badField) badField.focus();
         return;
     }
     var categoryId = productSearchCategory.value;
@@ -1085,7 +1341,12 @@ function createOrUpdateParameterValue(source, method) {
     var field = source.querySelector('[name="value"]');
     var value = field ? field.value : '';
     if (isNew && value === '') {
-        showMessage('Введите значение параметра', 'error');
+        if (field) {
+            markFieldError(field, 'Введите значение параметра');
+            field.focus();
+        } else {
+            showMessage('Введите значение параметра', 'error');
+        }
         return;
     }
 
@@ -1143,19 +1404,44 @@ function createCharacteristic(form) {
         })
         .catch(function (err) { showMessage(err.message, 'error'); });
 }
-document.getElementById('openModalBtn').onclick = function () {
-
-    openModal(modal);
-
-    // Применяем настройки при открытии окна,
-    // если выбран режим создания товара
-    if (
-        document.getElementById('type_product').checked &&
-        parentSelect.value
-    ) {
-        applyProductDefaults(Number(parentSelect.value));
+function setDefaultKitParent() {
+    var kitNode = nodesData.find(function (n) { return n.name === 'Наборы'; });
+    if (kitNode) {
+        parentSelect.value = String(kitNode.id);
+    } else {
+        var kitOpt = Array.prototype.find.call(parentSelect.options, function (o) {
+            return o.textContent.trim() === 'Наборы';
+        });
+        if (kitOpt) parentSelect.value = kitOpt.value;
+        else if (selectedCategoryId) parentSelect.value = selectedCategoryId;
     }
-};
+}
+
+function resetAddModalForMode(mode) {
+    addForm.reset();
+    resetKitSpecRows();
+    document.getElementById('type_category').checked = mode === 'category';
+    document.getElementById('type_product').checked = mode === 'product';
+    document.getElementById('type_kit').checked = mode === 'kit';
+    var typeSel = document.getElementById('product_type');
+    typeSel.value = mode === 'kit' ? 'kit' : 'part';
+
+    if (mode === 'kit') {
+        setDefaultKitParent();
+    } else if (selectedCategoryId) {
+        parentSelect.value = selectedCategoryId;
+    }
+
+    toggleProductFields();
+    if (isProductAddMode() && parentSelect.value) {
+        applyProductDefaults(Number(parentSelect.value));
+        if (mode === 'kit') typeSel.value = 'kit';
+        updateKitSpecVisibility();
+    }
+    openModal(modal);
+}
+
+document.getElementById('openModalBtn').onclick = function () { resetAddModalForMode('category'); };
 document.getElementById('openMoveModalBtn').onclick = function () {
     openModal(moveModal);
     updateMoveOptions();
@@ -1168,19 +1454,52 @@ document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape') closeModals();
 });
 
-document.getElementById('type_category').onchange = toggleProductFields;
-document.getElementById('type_product').onchange = toggleProductFields;
+document.getElementById('type_category').onchange = function () {
+    if (this.checked && parentSelect.disabled) {
+        parentSelect.disabled = false;
+        parentSelect.value = selectedCategoryId ? String(selectedCategoryId) : '';
+    }
+    toggleProductFields();
+};
+document.getElementById('type_product').onchange = function () {
+    if (this.checked && parentSelect.disabled) {
+        parentSelect.disabled = false;
+        parentSelect.value = selectedCategoryId ? String(selectedCategoryId) : '';
+        document.getElementById('product_type').value = 'part';
+    }
+    toggleProductFields();
+};
+document.getElementById('type_kit').onchange = function () {
+    if (this.checked) setDefaultKitParent();
+    toggleProductFields();
+};
+document.getElementById('product_type').onchange = function () { updateKitSpecVisibility(); };
+document.getElementById('kitAddSpecRow').onclick = function () { addKitSpecRow(); };
+document.getElementById('kitSpecRows').addEventListener('click', function (e) {
+    var rm = e.target.closest('.kit-row-remove');
+    if (!rm) return;
+    var row = rm.closest('.kit-spec-row');
+    if (row) row.remove();
+});
 // При изменении родительской категории настраиваем товар
 parentSelect.addEventListener('change', function () {
 
-    if (!document.getElementById('type_product').checked) {
+    if (!isProductAddMode()) {
         return;
     }
 
     var catId = Number(this.value);
+    var mode = getAddMode();
+
+    if (mode === 'kit') {
+        document.getElementById('product_type').value = 'kit';
+        updateKitSpecVisibility();
+        return;
+    }
 
     if (catId) {
         applyProductDefaults(catId);
+        updateKitSpecVisibility();
     }
 });
 document.getElementById('move_type_parent').onchange = toggleMoveType;

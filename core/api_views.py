@@ -73,6 +73,7 @@ from .service import (
     register_change,
     get_bom_changes,
     get_bom_change_log,
+    get_product_relations,
     find_route_deep,
     find_no_route,
     mr_q,
@@ -161,10 +162,21 @@ def _order_line_data(line):
             "quantity": line.quantity}
 
 
+def _order_privileged(request):
+    user = getattr(request, "user", None)
+    return bool(user and getattr(user, "is_superuser", False))
+
+
+def _ensure_order_editable(order, request):
+    if getattr(order, "status", "new") == "in_progress" and not _order_privileged(request):
+        raise ValueError("Заказ подтверждён и находится в процессе — изменения доступны только суперпользователю")
+
+
 def _order_data(order, include_lines=False):
     data = {"id": order.id, "number": order.number, "organization": order.organization,
             "contact": order.contact, "contact_info": order.contact_info,
             "due_date": order.due_date.isoformat() if order.due_date else None,
+            "status": getattr(order, "status", "new") or "new",
             "created_at": order.created_at.isoformat()}
     if include_lines:
         data["lines"] = [_order_line_data(line) for line in order.customerorderline_set.select_related("product", "variant").order_by("id")]
@@ -905,9 +917,20 @@ def api_apply_default_rules(request):
         return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
 
 
+def _orders_for_user(request):
+    orders = CustomerOrder.objects.all()
+    if not getattr(getattr(request, "user", None), "is_superuser", False):
+        orders = orders.filter(user_id=getattr(request.user, "id", None))
+    return orders
+
+
+def _order_for_user(request, order_id):
+    return get_object_or_404(_orders_for_user(request), pk=order_id)
+
+
 @require_http_methods(["GET"])
 def api_orders(request):
-    return JsonResponse({"ok": True, "data": [_order_data(order) for order in CustomerOrder.objects.order_by("-created_at")]})
+    return JsonResponse({"ok": True, "data": [_order_data(order) for order in _orders_for_user(request).order_by("-created_at")]})
 
 
 @require_http_methods(["GET"])
@@ -934,7 +957,7 @@ def api_create_order(request):
             number = _next_order_number()
             order = CustomerOrder.objects.create(number=number, organization=organization,
                 contact=contact, contact_info=contact_info,
-                due_date=due_date)
+                due_date=due_date, user_id=getattr(request.user, "id", None))
         return JsonResponse({"ok": True, "data": _order_data(order, True)})
     except (ValueError, KeyError, DatabaseError) as e:
         return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
@@ -942,16 +965,18 @@ def api_create_order(request):
 
 @require_http_methods(["GET", "PUT", "DELETE"])
 def api_order_detail(request, order_id):
-    order = get_object_or_404(CustomerOrder, pk=order_id)
+    order = _order_for_user(request, order_id)
     if request.method == "GET":
         return JsonResponse({"ok": True, "data": _order_data(order, True)})
     if request.method == "DELETE":
         try:
+            _ensure_order_editable(order, request)
             order.delete()
             return JsonResponse({"ok": True})
-        except DatabaseError as e:
-            return _json_error(_db_message(e))
+        except (ValueError, DatabaseError) as e:
+            return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
     try:
+        _ensure_order_editable(order, request)
         payload = _parse_json(request)
         if "organization" in payload:
             organization = payload["organization"].strip()
@@ -973,11 +998,26 @@ def api_order_detail(request, order_id):
         return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
 
 
+"Подтвердить заказ: перевести в процесс; дальнейшие изменения — только администратору"
+@require_http_methods(["POST"])
+def api_confirm_order(request, order_id):
+    order = _order_for_user(request, order_id)
+    try:
+        if getattr(order, "status", "new") == "in_progress":
+            raise ValueError("Заказ уже подтверждён")
+        order.status = "in_progress"
+        order.save(update_fields=["status"])
+        return JsonResponse({"ok": True, "data": _order_data(order, True)})
+    except (ValueError, DatabaseError) as e:
+        return _json_error(_db_message(e) if isinstance(e, DatabaseError) else str(e))
+
+
 @require_http_methods(["POST"])
 def api_order_lines(request, order_id):
+    order = _order_for_user(request, order_id)
     try:
         payload = _parse_json(request)
-        order = CustomerOrder.objects.get(pk=order_id)
+        _ensure_order_editable(order, request)
         product_id = int(payload["product_id"])
         product = Product.objects.get(pk=product_id)
         quantity = _order_quantity(payload["quantity"])
@@ -998,14 +1038,33 @@ def api_order_lines(request, order_id):
 
 @require_http_methods(["PUT", "DELETE"])
 def api_order_line_detail(request, line_id):
-    line = get_object_or_404(CustomerOrderLine.objects.select_related("product", "variant"), pk=line_id)
-    if request.method == "DELETE":
-        line.delete()
-        return JsonResponse({"ok": True})
+    line_query = CustomerOrderLine.objects.select_related("order", "product", "variant")
+    if not getattr(getattr(request, "user", None), "is_superuser", False):
+        line_query = line_query.filter(order__user_id=getattr(request.user, "id", None))
+    line = get_object_or_404(line_query, pk=line_id)
     try:
+        _ensure_order_editable(line.order, request)
+        if request.method == "DELETE":
+            line.delete()
+            return JsonResponse({"ok": True})
         payload = _parse_json(request)
         if "quantity" in payload:
             line.quantity = _order_quantity(payload["quantity"])
+        if "variant_id" in payload:
+            raw_variant_id = payload.get("variant_id")
+            try:
+                variant_id = int(raw_variant_id) if raw_variant_id not in (None, "") else None
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Некорректный вариант исполнения") from exc
+            template_exists = ConfigurationTemplate.objects.filter(product_id=line.product_id).exists()
+            if template_exists:
+                if not variant_id:
+                    raise ValueError("Для типового изделия выберите вариант исполнения")
+                if not ConfigurationVariant.objects.filter(id=variant_id, product_id=line.product_id).exists():
+                    raise ValueError("Выбранный вариант исполнения не принадлежит этому изделию")
+            elif variant_id:
+                raise ValueError("Для изделия без конфигуратора нельзя указать вариант исполнения")
+            line.variant_id = variant_id
         line.save()
         return JsonResponse({"ok": True, "data": _order_line_data(line)})
     except (ValueError, DatabaseError) as e:
@@ -1025,6 +1084,7 @@ def _serialize_product(product):
         "product_type": product.product_type_id,
         "unit_id": product.unit_id,
         "base_product_id": product.base_product_id,
+        "base_product_name": product.base_product.name if product.base_product_id and product.base_product else None,
     }
 
 
@@ -2541,6 +2601,15 @@ def api_bom_changes(request, product_id):
         return JsonResponse({"ok": True, "data": [_serialize_bom_change(c) for c in changes]})
     except (TypeError, ValueError) as e:
         return _json_error(str(e))
+
+"Связи изделия: базовая версия, модификации и где используется как компонент"
+@require_http_methods(["GET"])
+def api_bom_product_relations(request, product_id):
+    try:
+        return JsonResponse({"ok": True, "data": get_product_relations(product_id)})
+    except (TypeError, ValueError) as e:
+        return _json_error(str(e))
+
 
 "Журнал правок состава изделия, сначала свежие"
 @require_http_methods(["GET"])

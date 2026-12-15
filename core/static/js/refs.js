@@ -210,8 +210,21 @@ tabLoaders.refs = function () {
         });
 };
 
-// Запускаем после того, как все скрипты загружены
-openTabFromHash();
+// При открытии приложения всегда показываем раздел «Каталог»
+// (хэш от прошлой сессии в адресной строке не должен открывать другую вкладку),
+// кроме ссылки на карточку изделия #product/<id> — её открываем поверх каталога.
+if (location.hash.indexOf('#product/') === 0) {
+    openTabFromHash();
+} else {
+    showTab('catalog');
+    if (location.hash) {
+        try {
+            history.replaceState(null, '', location.pathname + location.search);
+        } catch (e) {
+            location.hash = '';
+        }
+    }
+}
 
 document.getElementById('parameterDefinitionForm').addEventListener('submit', function (e) {
     e.preventDefault();

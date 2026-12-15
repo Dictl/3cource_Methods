@@ -11,8 +11,8 @@ from django.db.migrations.recorder import MigrationRecorder
 
 SCHEMA_FILE = settings.BASE_DIR / 'schema.sql'
 # Схема v5 уже содержала функции v6, а патч v6 не менял отметку версии.
-CURRENT_SCHEMA_VERSION = 17
-COMPATIBLE_SCHEMA_VERSIONS = {5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, CURRENT_SCHEMA_VERSION}
+CURRENT_SCHEMA_VERSION = 20
+COMPATIBLE_SCHEMA_VERSIONS = {5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, CURRENT_SCHEMA_VERSION}
 
 
 def _log(msg):
@@ -82,6 +82,15 @@ def ensure_schema():
                 if version < 17:
                     constraint_functions_upgrade = schema.split('-- CONFIGURATION_V17_BEGIN', 1)[1].split('-- CONFIGURATION_V17_END', 1)[0]
                     cur.execute(constraint_functions_upgrade)
+                if version < 18:
+                    inheritance_upgrade = schema.split('-- CONFIGURATION_V18_BEGIN', 1)[1].split('-- CONFIGURATION_V18_END', 1)[0]
+                    cur.execute(inheritance_upgrade)
+                if version < 19:
+                    orders_upgrade = schema.split('-- ORDERS_V19_BEGIN', 1)[1].split('-- ORDERS_V19_END', 1)[0]
+                    cur.execute(orders_upgrade)
+                if version < 20:
+                    order_owner_upgrade = schema.split('-- ORDERS_V20_BEGIN', 1)[1].split('-- ORDERS_V20_END', 1)[0]
+                    cur.execute(order_owner_upgrade)
                 cur.execute('UPDATE schema_version SET version = %s', [CURRENT_SCHEMA_VERSION])
             return
 

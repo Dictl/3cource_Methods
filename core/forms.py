@@ -11,6 +11,12 @@ class RussianAuthenticationForm(AuthenticationForm):
 
 
 class RussianUserCreationForm(UserCreationForm):
+    first_name = forms.CharField(
+        label=_('Имя'),
+        max_length=150,
+        required=True,
+        widget=forms.TextInput(attrs={'autocomplete': 'given-name', 'placeholder': 'Имя'}),
+    )
     password1 = forms.CharField(
         label=_('Пароль'),
         strip=False,
@@ -23,3 +29,6 @@ class RussianUserCreationForm(UserCreationForm):
         widget=forms.PasswordInput(attrs={'autocomplete': 'new-password'}),
         help_text=_('Введите тот же пароль ещё раз.'),
     )
+
+    class Meta(UserCreationForm.Meta):
+        fields = ("username", "first_name")

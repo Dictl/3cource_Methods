@@ -83,10 +83,13 @@ tabLoaders.route = function () {
         .then(function (results) {
             routeState.products = results[0];
 
-            // адрес вида #route/15 открывает вкладку и изделие 15
+            // адрес вида #route/15 открывает вкладку и выбирает изделие 15
             var parts = location.hash.replace('#', '').split('/');
-            if (parts[0] === 'route' && parts[1] && !routeState.productId) {
-                routeState.productId = parts[1];
+            if (parts[0] === 'route' && parts[1]) {
+                if (String(routeState.productId) !== String(parts[1])) {
+                    routeState.productId = parts[1];
+                    routeState.routeId = '';
+                }
             }
 
             var html = '<option value="">— Выберите изделие —</option>';
@@ -137,6 +140,7 @@ function loadRouteProduct() {
 
             document.getElementById('routeEmpty').hidden = routes.length > 0;
             document.getElementById('routeManage').hidden = routes.length === 0;
+            if (typeof fitBomAddFormWidths === 'function') setTimeout(fitBomAddFormWidths, 0);
 
             if (routeState.routeId) {
                 loadRouteDetails();
@@ -170,6 +174,7 @@ function renderRouteOperations(details) {
     container.innerHTML = details.operations.map(function (op, index) {
         return renderRouteOperationCard(op, index === 0, index === lastIndex, details.operations.slice(0, index));
     }).join('');
+    if (typeof fitBomAddFormWidths === 'function') setTimeout(fitBomAddFormWidths, 0);
 }
 
 // Карточка операции: поля операции, инструмент и оснастка, материалы и комплектующие
@@ -186,9 +191,20 @@ function renderRouteOperationCard(op, isFirst, isLast, predecessors) {
     });
 
     var html = '<div class="route-operation" data-id="' + op.id + '" data-position="' + op.position_no + '"'
-        + ' style="border:1px solid #d5dbe6;border-radius:8px;padding:12px 16px;margin:14px 0">';
+        + ' style="border:1px solid var(--border-strong);border-radius:8px;padding:12px 16px;margin:14px 0">';
 
-    html += '<h4 style="margin:0 0 10px">Операция ' + op.position_no + '</h4>';
+    var bodyId = 'route-op-body-' + op.id;
+    html += '<div class="route-op-header">'
+        + '<button type="button" class="route-op-toggle" aria-expanded="true" aria-controls="' + bodyId
+        + '" title="Свернуть операцию">'
+        + '<span class="route-op-caret" aria-hidden="true">&#9662;</span> Операция ' + op.position_no
+        + '</button>'
+        + '<button type="button" class="op-up route-op-move" title="Переместить операцию выше"'
+        + ' aria-label="Переместить операцию выше"' + (isFirst ? ' disabled' : '') + '>&#8593;</button>'
+        + '<button type="button" class="op-down route-op-move" title="Переместить операцию ниже"'
+        + ' aria-label="Переместить операцию ниже"' + (isLast ? ' disabled' : '') + '>&#8595;</button>'
+        + '</div>';
+    html += '<div class="route-op-body" id="' + bodyId + '">';
 
     // поля операции
     html += '<div class="form-row">'
@@ -202,8 +218,6 @@ function renderRouteOperationCard(op, isFirst, isLast, predecessors) {
         + '<label>Тшт <input class="op-time" type="number" min="0.01" step="any" value="' + op.time_norm + '"></label>'
         + '<select class="op-time-unit">'
         + routeSelectOptions(refs.timeUnits, function (u) { return u.symbol; }, op.time_unit_id, '') + '</select>'
-        + '<button type="button" class="op-up"' + (isFirst ? ' disabled' : '') + '>↑</button>'
-        + '<button type="button" class="op-down"' + (isLast ? ' disabled' : '') + '>↓</button>'
         + '<button type="button" class="op-save">Сохранить</button>'
         + '<button type="button" class="op-delete danger">Удалить</button>'
         + '</div>';
@@ -223,7 +237,7 @@ function renderRouteOperationCard(op, isFirst, isLast, predecessors) {
         } }
     ], op.tools, 'Инструмент не указан', 'refs-table');
 
-    html += '<div class="form-row">'
+    html += '<div class="form-row route-op-add">'
         + '<select class="tool-new-select">'
         + routeSelectOptions(refs.tooling, function (t) { return t.designation + ' — ' + t.name; }, '', 'Инструмент или оснастка')
         + '</select>'
@@ -258,7 +272,7 @@ function renderRouteOperationCard(op, isFirst, isLast, predecessors) {
         } }
     ], op.materials, 'Материалы не указаны', 'refs-table');
 
-    html += '<div class="form-row">'
+    html += '<div class="form-row route-op-add">'
         + '<select class="mat-new-product">'
         + routeSelectOptions(materialProducts, routeProductLabel, '', 'Материал или комплектующее')
         + '</select>'
@@ -273,7 +287,8 @@ function renderRouteOperationCard(op, isFirst, isLast, predecessors) {
         + '<button type="button" class="mat-add">Добавить материал</button>'
         + '</div>';
 
-    html += '</div>';
+    html += '</div>'; // .route-op-body
+    html += '</div>'; // .route-operation
     return html;
 }
 
@@ -379,14 +394,25 @@ document.getElementById('routeOperations').addEventListener('change', function (
 });
 
 document.getElementById('routeOperations').addEventListener('click', function (e) {
-    var t = e.target;
-    var card = t.closest('.route-operation');
-    if (!card || t.tagName !== 'BUTTON') return;
+    var t = e.target.closest('button');
+    var card = e.target.closest('.route-operation');
+    if (!card || !t) return;
 
     var operationId = card.getAttribute('data-id');
     var position = Number(card.getAttribute('data-position'));
     var rowId = t.getAttribute('data-id');
     var row = t.closest('tr');
+
+    // свернуть / развернуть карточку операции
+    if (t.classList.contains('route-op-toggle')) {
+        var body = card.querySelector('.route-op-body');
+        var expanded = t.getAttribute('aria-expanded') !== 'false';
+        t.setAttribute('aria-expanded', expanded ? 'false' : 'true');
+        t.setAttribute('title', expanded ? 'Развернуть операцию' : 'Свернуть операцию');
+        if (body) body.hidden = expanded;
+        card.classList.toggle('route-op-collapsed', expanded);
+        return;
+    }
 
     function done(text, type) {
         showMessage(text, type || 'success');

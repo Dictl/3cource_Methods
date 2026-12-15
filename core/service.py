@@ -36,7 +36,7 @@ def base_output():
 
 "Получение всего product"
 def base_product_output():
-    return list(Product.objects.all())
+    return list(Product.objects.select_related("base_product").all())
 
 "Создаст ли перемещение classifier_node цикл"
 def would_create_cycle(all_base, node_id, new_parent_id):
@@ -660,7 +660,7 @@ def delete_enum_definition(enum_definition_id):
 
     enum_def.delete()
 
-"поиск всех перечислений(своих и детей)"
+"поиск всех перечислений, доступных классу: свои, предков (наследуются вниз) и потомков"
 def enum_definitions_for_class_tree(classifier_node_id):
     classifier_node_id = int(classifier_node_id)
 
@@ -669,13 +669,24 @@ def enum_definitions_for_class_tree(classifier_node_id):
     if not any(n.id == classifier_node_id for n in all_base):
         raise ValueError(f"ClassifierNode с id={classifier_node_id} не найден")
 
+    # Предки от ближайшего к корню: перечисление класса наследуется его подклассами,
+    # поэтому изделию в конечном классе доступны перечисления родительских категорий.
+    ancestor_ids = []
+    by_id = {n.id: n for n in all_base}
+    node = by_id.get(classifier_node_id)
+    seen = set()
+    while node is not None and node.id not in seen:
+        seen.add(node.id)
+        ancestor_ids.append(node.id)
+        node = by_id.get(node.parent_id) if node.parent_id else None
+
     descendants = search_child_nodes(all_base, classifier_node_id)
-    node_ids = [classifier_node_id] + [n.id for n in descendants]
+    descendant_ids = [n.id for n in descendants if n.id not in seen]
 
-    enum_defs = list(EnumDefinition.objects.filter(classifier_node_id__in=node_ids)
-        .order_by("classifier_node_id", "id"))
+    node_ids = ancestor_ids + descendant_ids
 
-    return enum_defs
+    found = {ed.classifier_node_id: ed for ed in EnumDefinition.objects.filter(classifier_node_id__in=node_ids)}
+    return [found[nid] for nid in node_ids if nid in found]
 
 "ближайшее перечисление вверх по дереву классов (для параметра-перечисления)"
 def nearest_enum_definition(classifier_node_id):
@@ -1467,6 +1478,12 @@ def update_bom_item(bom_item_id, quantity=None, per_quantity=None, unit_id=None,
     except BomItem.DoesNotExist as exc:
         raise ValueError("Строка состава не найдена") from exc
 
+    old_quantity = bom_item.quantity
+    old_per_quantity = bom_item.per_quantity
+    old_unit_id = bom_item.unit_id
+    old_position_no = bom_item.position_no
+    old_is_base = bool(bom_item.is_base)
+
     if quantity is not None:
         try:
             bom_item.quantity = Decimal(str(quantity))
@@ -1494,13 +1511,38 @@ def update_bom_item(bom_item_id, quantity=None, per_quantity=None, unit_id=None,
     if is_base is not None:
         bom_item.is_base = bool(is_base)
 
+    # Если значения не изменились, новое изменение спецификации не регистрируем
+    def _num(value):
+        return format(Decimal(value).normalize(), 'f')
+
+    parts = []
+    if bom_item.quantity != old_quantity:
+        parts.append(f"количество компонента {_num(old_quantity)} → {_num(bom_item.quantity)}")
+    if bom_item.per_quantity != old_per_quantity:
+        parts.append(f"на количество изделий {_num(old_per_quantity)} → {_num(bom_item.per_quantity)}")
+    if bom_item.unit_id != old_unit_id:
+        old_unit = Unit.objects.filter(id=old_unit_id).first()
+        new_unit = Unit.objects.filter(id=bom_item.unit_id).first()
+        old_symbol = old_unit.symbol if old_unit else str(old_unit_id)
+        new_symbol = new_unit.symbol if new_unit else str(bom_item.unit_id)
+        parts.append(f"ед. изм. {old_symbol} → {new_symbol}")
+    if bom_item.position_no != old_position_no:
+        parts.append(f"позиция № {old_position_no} → {bom_item.position_no}")
+    if bool(bom_item.is_base) != old_is_base:
+        parts.append(f"из базы: {'да' if old_is_base else 'нет'} → {'да' if bom_item.is_base else 'нет'}")
+
+    if not parts:
+        return bom_item
+
+    description = change_description or (
+        f"Изменена строка состава: компонент '{bom_item.component.name}' — " + "; ".join(parts)
+    )
+
     try:
         with transaction.atomic():
             _call_db_function(
                 "SELECT register_change(%s, %s, %s) AS id",
-                [bom_item.parent_product_id,
-                 change_description or f"Обновлена норма компонента '{bom_item.component.name}'",
-                 author],
+                [bom_item.parent_product_id, description, author],
             )
             bom_item.save()
     except DatabaseError as e:
@@ -1634,6 +1676,27 @@ def get_bom_change_log(product_id):
         ORDER BY l.changed_at DESC, l.id DESC
     """
     return _call_db_function(sql, [product_id])
+
+"Связи изделия: базовая версия, созданные модификации и где изделие используется как компонент"
+def get_product_relations(product_id):
+    product_id = _check_product_exists(product_id)
+    product = Product.objects.select_related("base_product").get(id=product_id)
+
+    base = None
+    if product.base_product_id and product.base_product:
+        bp = product.base_product
+        base = {"id": bp.id, "name": bp.name, "designation": bp.designation}
+
+    modifications = list(
+        Product.objects.filter(base_product_id=product_id).order_by("id")
+        .values("id", "name", "designation")
+    )
+    used_in = list(
+        Product.objects.filter(bom_items__component_id=product_id).distinct().order_by("id")
+        .values("id", "name", "designation")
+    )
+    return {"base": base, "modifications": modifications, "used_in": used_in}
+
 
 #############################################СПРАВОЧНИКИ ТЕХПРОЦЕССА#############################################
 

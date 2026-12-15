@@ -5,41 +5,58 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Классификатор изделий</title>
-    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=202612110620">
+    <script>
+        (function () {
+            try {
+                if (localStorage.getItem('mispris-theme') === 'dark') {
+                    document.documentElement.setAttribute('data-theme', 'dark');
+                }
+            } catch (e) {}
+        })();
+    </script>
+    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=202612161900">
     <link rel="stylesheet" href="{% static 'css/order-print.css' %}">
 </head>
-<body>
+<body class="{% if request.user.is_staff or request.user.is_superuser %}staff{% endif %}{% if request.user.is_superuser %} superuser{% endif %}" data-user-name="{{ request.user.get_full_name|default:request.user.first_name|default:request.user.username }}" data-user-superuser="{% if request.user.is_superuser %}1{% else %}0{% endif %}">
     {% csrf_token %}
 
     <header class="header">
-        <div>
-            <h1>Классификатор изделий</h1>
+        <div class="header-left">
+            <div class="brand">
+                <span class="logo-square" aria-hidden="true">К</span>
+                <h1>Классификатор изделий</h1>
+            </div>
             <div class="user-info">
                 <span class="user-name">{{ request.user.username }}</span>
-                <span class="user-role">{% if request.user.is_staff %}администратор{% else %}клиент{% endif %}</span>
+                <span class="user-role">{% if request.user.is_superuser %}суперпользователь{% elif request.user.is_staff %}администратор{% else %}клиент{% endif %}</span>
                 <a href="{% url 'logout' %}">Выйти</a>
+                <button type="button" id="themeToggle" class="theme-toggle" title="Переключить светлую / тёмную тему" aria-label="Переключить светлую / тёмную тему">
+                    <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+                    <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+                </button>
             </div>
         </div>
-        <nav class="tabs">
-            <button type="button" class="tab-btn active" data-tab="catalog">Каталог</button>
-            <button type="button" class="tab-btn" data-tab="bom">Спецификация (BOM)</button>
-            <button type="button" class="tab-btn" data-tab="route">Маршрут (техпроцесс)</button>
-            <button type="button" class="tab-btn" data-tab="configurator">Конфигуратор</button>
-            <button type="button" class="tab-btn" data-tab="refs">Справочники</button>
+        <nav class="tabs" role="tablist" aria-label="Разделы приложения">
+            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="catalog" id="tabbtn-catalog" aria-controls="tab-catalog">Каталог</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="bom" id="tabbtn-bom" aria-controls="tab-bom" tabindex="-1">Спецификация (BOM)</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="route" id="tabbtn-route" aria-controls="tab-route" tabindex="-1">Маршрут (техпроцесс)</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="configurator" id="tabbtn-configurator" aria-controls="tab-configurator" tabindex="-1">Конфигуратор</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="orders" id="tabbtn-orders" aria-controls="tab-orders" tabindex="-1">Заказы</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="refs" id="tabbtn-refs" aria-controls="tab-refs" tabindex="-1">Справочники</button>
         </nav>
     </header>
 
-    <div id="messageBox"></div>
+    <div id="messageBox" class="toast-stack" role="status" aria-live="polite" aria-atomic="false"></div>
 
     <!-- ======================= КАТАЛОГ ======================= -->
-    <section id="tab-catalog" class="tab">
+    <section id="tab-catalog" class="tab" role="tabpanel" aria-labelledby="tabbtn-catalog">
         <div class="layout">
             <aside class="sidebar">
                 <div class="toolbar">
                     <button type="button" id="openModalBtn">+ Добавить</button>
                     <button type="button" id="openMoveModalBtn">Переместить</button>
                     <button type="button" id="openProductSearchBtn">Поиск изделий</button>
-                    <button type="button" id="importClassifierBtn" title="Импорт классов и изделий из JSON внешней системы">Импорт</button>
+                    <!--<button type="button" id="importClassifierBtn" title="Импорт классов и изделий из JSON внешней системы">Импорт</button>-->
                     <input type="file" id="importClassifierFile" accept=".json,application/json" hidden>
                 </div>
                 <h2>Дерево категорий</h2>
@@ -62,19 +79,20 @@
                 <div id="contentContainer">
                     <p class="muted">Выберите категорию в дереве слева.</p>
                 </div>
-                <div id="productCard"></div>
+                <div id="productCard" hidden></div>
             </main>
         </div>
     </section>
 
     <!-- ======================= СПЕЦИФИКАЦИЯ ======================= -->
-    <section id="tab-bom" class="tab" hidden>
+    <section id="tab-bom" class="tab" hidden role="tabpanel" aria-labelledby="tabbtn-bom">
         <div class="form-row">
             <label for="bomProductSelect">Изделие:</label>
             <select id="bomProductSelect">
                 <option value="">— Выберите изделие —</option>
             </select>
         </div>
+        <p id="bomEmptyHint" class="empty-hint">Выберите изделие, чтобы увидеть состав спецификации и расчёт потребности.</p>
 
         <div id="bomContent" hidden>
             <h2 id="bomTitle"></h2>
@@ -82,13 +100,14 @@
             <h3>1. Состав изделия</h3>
             <form id="bomAddItemForm" class="form-row">
                 <select id="bomComponentSelect" required></select>
-                <label for="bomItemQuantity">Норма</label>
-                <input type="number" id="bomItemQuantity" min="0.001" step="any" value="1" required>
-                <label for="bomItemPerQuantity">На 1</label>
-                <input type="number" id="bomItemPerQuantity" min="0.001" step="any" value="1" required>
+                <label for="bomItemQuantity" title="Сколько компонента входит в указанное количество изделий">Количество компонента</label>
+                <input type="number" id="bomItemQuantity" min="0.001" step="any" value="1" required title="Сколько компонента берётся (в единицах измерения справа)">
+                <label for="bomItemPerQuantity" title="На какое количество изделий задано указанное количество компонента">На количество изделий</label>
+                <input type="number" id="bomItemPerQuantity" min="0.001" step="any" value="1" required title="На какое количество изделий задано количество компонента">
                 <select id="bomItemUnitSelect" required></select>
                 <button type="submit">Добавить компонент</button>
             </form>
+            <p class="muted bom-norm-hint">Норма на 1 изделие = «Количество компонента» ÷ «На количество изделий». Например: 1 г на 100 изделий → 0,01 г на одно изделие.</p>
             <div id="bomTree"></div>
 
             <h3>2. Расчёт потребности</h3>
@@ -110,25 +129,23 @@
                 <input type="text" id="modDesignation" placeholder="Обозначение (необязательно)">
                 <button type="submit">Создать модификацию</button>
             </form>
+            <h4>Модификации и связи изделия</h4>
+            <div id="bomModRelations"></div>
 
             <h3>4. История изменений</h3>
+            <p class="muted">Изменения спецификации регистрируются автоматически при добавлении, изменении и удалении позиций состава.</p>
             <div id="bomChanges"></div>
-            <form id="bomChangeForm" class="form-row">
-                <input type="text" id="changeDescription" placeholder="Описание изменения" required>
-                <button type="submit">Зарегистрировать изменение</button>
-            </form>
-            <h4>Правки состава</h4>
-            <div id="bomChangeLog"></div>
         </div>
     </section>
     <!-- ======================= МАРШРУТ (ТЕХПРОЦЕСС) ======================= -->
-    <section id="tab-route" class="tab" hidden>
+    <section id="tab-route" class="tab" hidden role="tabpanel" aria-labelledby="tabbtn-route">
         <div class="form-row">
             <label for="routeProductSelect">Изделие:</label>
             <select id="routeProductSelect">
                 <option value="">— Выберите изделие —</option>
             </select>
         </div>
+        <p id="routeEmptyHint" class="empty-hint">Выберите изделие, чтобы увидеть маршрутную технологию, нормы расхода и калькуляцию.</p>
 
         <div id="routeContent" hidden>
             <h2 id="routeTitle"></h2>
@@ -178,79 +195,65 @@
             <div id="routeMaterials"></div>
             <h4>Трудовые ресурсы</h4>
             <div id="routeLabor"></div>
-
             <h3>4. Калькуляция себестоимости</h3>
-            <p class="hint">Стоимость материалов рассчитывается по разрешённому производственному составу: входы маршрута заменяют совпадающие позиции спецификации, а остальные компоненты сохраняются.</p>
             <div id="routeCost"></div>
         </div>
     </section>
 
     <!-- ======================= КОНФИГУРАТОР И ЗАКАЗЫ ======================= -->
-    <section id="tab-configurator" class="tab configurator-tab" hidden>
-        <h2>Конфигуратор изделий и заказы</h2>
+    <section id="tab-configurator" class="tab configurator-tab" hidden role="tabpanel" aria-labelledby="tabbtn-configurator">
+        <h2>Конфигуратор изделий</h2>
 
-        <h3>Типовые изделия</h3>
-        <div id="configTemplates"></div>
+        <h3 id="cfg-sec-templates" class="scroll-target">
+            <button type="button" id="configTemplatesToggle" class="config-section-toggle" aria-expanded="false" aria-controls="configTemplatesBody">
+                <span class="config-section-caret" aria-hidden="true">▾</span>Типовые изделия
+            </button>
+        </h3>
+        <div id="configTemplatesBody" hidden>
+            <div id="configTemplates"></div>
+        </div>
+        <div id="configOrderEditBox" class="order-edit-context" hidden></div>
 
-        <h3>Изделие</h3>
+        <h3 id="cfg-sec-product" class="scroll-target">Изделие</h3>
         <div class="form-row config-product-bar">
             <label for="configProductSelect">Изделие:</label>
             <select id="configProductSelect" title="Показаны изделия, у которых может быть состав"><option value="">— Выберите изделие —</option></select>
         </div>
-        <p id="configProductHint" class="hint"></p>
 
-        <h3>Параметры изделия</h3>
-        <div class="form-row">
-            <button id="configAddParameter" type="button">Добавить параметр</button>
-            <button id="configSaveParameters" class="primary" type="button">Сохранить параметры</button>
+        <div class="config-build-block">
+            <h3 id="cfg-sec-params" class="scroll-target">Параметры изделия</h3>
+            <div class="form-row">
+                <button id="configAddParameter" type="button">Добавить параметр</button>
+                <button id="configSaveParameters" class="primary" type="button">Сохранить параметры</button>
+            </div>
+            <div id="configParameters"></div>
+
+            <h3 id="cfg-sec-slots" class="scroll-target">Позиции сборки (слоты)</h3>
+            <div class="form-row">
+                <button id="configAddSlot" type="button">Добавить слот</button>
+                <button id="configSaveSlots" class="primary" type="button">Сохранить слоты</button>
+            </div>
+            <div id="configSlots"></div>
+
+            <h3 id="cfg-sec-components" class="scroll-target">Подбор компонентов</h3>
+            <div id="configComponents"></div>
+
+            <div id="cfg-sec-check" class="config-build-actions scroll-target">
+                <div id="configCheck" class="form-row">
+                    <button id="configConfirmVariant" class="primary" type="button">Подтвердить конфигурацию</button>
+                </div>
+                <div id="configCheckBadge"></div>
+                <div id="configIssues"></div>
+            </div>
         </div>
-        <div id="configParameters"></div>
 
-        <h3>Позиции сборки (слоты)</h3>
-        <div class="form-row">
-            <button id="configAddSlot" type="button">Добавить слот</button>
-            <button id="configSaveSlots" class="primary" type="button">Сохранить слоты</button>
-        </div>
-        <div id="configSlots"></div>
-
-        <h3>Подбор компонентов</h3>
-        <div id="configComponents"></div>
-
-        <h3>Проверка конфигурации</h3>
-        <div id="configCheck" class="form-row">
-            <button id="configValidate" type="button">Проверить конфигурацию</button>
-            <button id="configCreateVariant" class="primary" type="button">Создать вариант</button>
-        </div>
-        <div id="configCheckBadge"></div>
-        <div id="configIssues"></div>
-
-        <h3>Варианты исполнения</h3>
+        <h3 id="cfg-sec-variants" class="scroll-target">Варианты исполнения</h3>
         <div id="configVariants"></div>
         <div id="configVariantDocs"></div>
 
-        <h3>Заказ</h3>
-        <form id="orderForm" class="form-row">
-            <input id="orderNumber" placeholder="Номер создаётся автоматически" readonly title="Номер заказа создаётся автоматически">
-            <input id="orderOrganization" placeholder="Организация" required>
-            <input id="orderContact" placeholder="Контактное лицо" required>
-            <input id="orderContactInfo" placeholder="Телефон или e-mail" required title="Введите e-mail или телефон из 10–15 цифр">
-            <input id="orderDueDate" type="date" required>
-            <button class="primary" type="submit">Создать заказ</button>
-        </form>
-        <div class="form-row">
-            <label for="orderSelect">Текущий заказ:</label><select id="orderSelect"><option value="">— Выберите заказ —</option></select>
-            <label for="orderProductSelect">Добавить изделие:</label><select id="orderProductSelect"><option value="">— Выберите изделие —</option></select>
-            <span id="orderVariantWrap" hidden>
-                <label for="orderVariantSelect">Вариант исполнения:</label>
-                <select id="orderVariantSelect"><option value="">— По параметрам конфигуратора —</option></select>
-            </span>
-            <label for="orderQuantity">Количество:</label><input id="orderQuantity" type="number" min="1" step="1" value="1">
-            <button id="orderAddLine" class="primary" type="button">Проверить и добавить конфигурацию</button>
-        </div>
-        <div id="orderLines"></div>
-        <div id="ordersList"></div>
 
-        <details class="config-settings">
+
+        <details class="config-settings scroll-target" id="cfg-sec-settings">
             <summary>Настройка шаблона: правила и библиотека правил</summary>
 
             <h4>Правила конфигурации</h4>
@@ -273,7 +276,6 @@
             <div id="configRules"></div>
 
             <h4>Правила по умолчанию</h4>
-            <p class="hint">Общая библиотека базовых правил совместимости. Примените выбранные правила к шаблону текущего изделия — они скопируются в его правила с проверкой на параметры и слоты. Колонка «Требования» показывает, какие ключи слотов и параметров должны быть заведены в шаблоне (ключи в правилах и в «Позиции сборки (слоты)» должны совпадать).</p>
             <div class="form-row">
                 <button id="configApplyDefaultRules" type="button">Применить к шаблону</button>
                 <button id="configAddDefaultRule" type="button">Добавить правило в библиотеку</button>
@@ -301,9 +303,45 @@
         </details>
     </section>
 
+    <!-- ======================= ЗАКАЗЫ ======================= -->
+    <section id="tab-orders" class="tab" hidden role="tabpanel" aria-labelledby="tabbtn-orders">
+        <h2>Заказы</h2>
+        <h3 id="orders-sec-order" class="scroll-target">Оформление заказа</h3>
+        <form id="orderForm" class="form-row">
+            <input id="orderNumber" placeholder="Номер создаётся автоматически" readonly title="Номер заказа создаётся автоматически">
+            <input id="orderOrganization" placeholder="Организация" required>
+            <input id="orderContact" placeholder="Контактное лицо" required value="{% if not request.user.is_superuser %}{{ request.user.get_full_name|default:request.user.first_name|default:request.user.username }}{% endif %}">
+            <input id="orderContactInfo" placeholder="Телефон или e-mail" required title="Введите e-mail или телефон из 10–15 цифр">
+            <input id="orderDueDate" type="date" required>
+            <button class="primary" type="submit">Создать заказ</button>
+        </form>
+        <div class="form-row">
+            <label for="orderSelect">Текущий заказ:</label><select id="orderSelect"><option value="">— Выберите заказ —</option></select>
+            <label for="orderProductSelect">Добавить изделие:</label><select id="orderProductSelect"><option value="">— Выберите изделие —</option></select>
+            <span id="orderVariantWrap" hidden>
+                <label for="orderVariantSelect">Вариант исполнения:</label>
+                <select id="orderVariantSelect"><option value="">— По параметрам конфигуратора —</option></select>
+            </span>
+            <label for="orderQuantity">Количество:</label><input id="orderQuantity" type="number" min="1" step="1" value="1">
+            <button id="orderAddLine" class="primary" type="button">Добавить</button>
+        </div>
+        <div id="orderLines"></div>
+        <div id="ordersList"></div>
+    </section>
+
     <!-- ======================= СПРАВОЧНИКИ ======================= -->
-    <section id="tab-refs" class="tab" hidden>
-        <h2>Единицы измерения</h2>
+    <section id="tab-refs" class="tab" hidden role="tabpanel" aria-labelledby="tabbtn-refs">
+        <nav class="section-nav" aria-label="Разделы вкладки «Справочники»">
+            <button type="button" data-scroll-to="refs-sec-units">Единицы измерения</button>
+            <button type="button" data-scroll-to="refs-sec-params">Параметры</button>
+            <button type="button" data-scroll-to="refs-sec-enums">Перечисления</button>
+            <button type="button" data-scroll-to="refs-sec-opclasses">Классы операций</button>
+            <button type="button" data-scroll-to="refs-sec-workcenters">ГРЦ</button>
+            <button type="button" data-scroll-to="refs-sec-professions">Профессии</button>
+            <button type="button" data-scroll-to="refs-sec-tooling">Инструмент</button>
+            <button type="button" data-scroll-to="refs-sec-functions">Функции ограничений</button>
+        </nav>
+        <h2 id="refs-sec-units" class="scroll-target">Единицы измерения</h2>
         <form id="unitDefinitionForm" class="form-row">
             <select id="unitDimensionSelect" required></select>
             <input id="unitName" placeholder="Название единицы" required>
@@ -314,7 +352,7 @@
         </form>
         <div id="unitsTable"><p class="muted">Загрузка...</p></div>
 
-        <h2>Параметры</h2>
+        <h2 id="refs-sec-params" class="scroll-target">Параметры</h2>
         <form id="parameterDefinitionForm" class="form-row">
             <select id="parameterClassSelect" required></select>
             <input id="parameterName" placeholder="Название параметра" required>
@@ -334,7 +372,7 @@
         </form>
         <div id="paramsTable"><p class="muted">Загрузка...</p></div>
 
-        <h2>Перечисления</h2>
+        <h2 id="refs-sec-enums" class="scroll-target">Перечисления</h2>
         <form id="enumDefinitionForm" class="form-row">
             <select id="enumClassSelect" required></select>
             <input id="enumDescription" placeholder="Название перечисления" required>
@@ -346,7 +384,7 @@
             <button type="submit">Добавить значение</button>
         </form>
         <div id="enumsTable"><p class="muted">Загрузка...</p></div>
-                <h2>Классы операций</h2>
+                <h2 id="refs-sec-opclasses" class="scroll-target">Классы операций</h2>
         <form id="operationClassForm" class="form-row">
             <select id="operationClassParentSelect"></select>
             <input id="operationClassName" placeholder="Название класса операций" required>
@@ -354,7 +392,7 @@
         </form>
         <div id="operationClassesTable"><p class="muted">Загрузка...</p></div>
 
-        <h2>Группы рабочих центров (ГРЦ)</h2>
+        <h2 id="refs-sec-workcenters" class="scroll-target">Группы рабочих центров (ГРЦ)</h2>
         <form id="workCenterForm" class="form-row">
             <select id="workCenterParentSelect"></select>
             <input id="workCenterName" placeholder="Название цеха, участка или ГРЦ" required>
@@ -362,7 +400,7 @@
         </form>
         <div id="workCentersTable"><p class="muted">Загрузка...</p></div>
 
-        <h2>Профессии</h2>
+        <h2 id="refs-sec-professions" class="scroll-target">Профессии</h2>
         <form id="professionForm" class="form-row">
             <input id="professionName" placeholder="Название профессии" required>
             <input id="professionGrade" type="number" min="1" max="8" step="1" value="3" placeholder="Разряд" required>
@@ -371,7 +409,7 @@
         </form>
         <div id="professionsTable"><p class="muted">Загрузка...</p></div>
 
-        <h2>Инструмент и оснастка</h2>
+        <h2 id="refs-sec-tooling" class="scroll-target">Инструмент и оснастка</h2>
         <form id="toolingForm" class="form-row">
             <input id="toolingDesignation" placeholder="Обозначение" required>
             <input id="toolingName" placeholder="Название" required>
@@ -383,7 +421,7 @@
         </form>
         <div id="toolingTable"><p class="muted">Загрузка...</p></div>
 
-        <h2>Функции ограничений</h2>
+        <h2 id="refs-sec-functions" class="scroll-target">Функции ограничений</h2>
         <p class="hint">Общая библиотека функций для ограничений типовых изделий. Функции принимают формальные аргументы и могут вызываться из правил разных изделий. Используемую функцию нельзя удалить или изменить её аргументы и тип результата.</p>
         <div class="form-row">
             <button id="configAddFunction" type="button">Добавить функцию</button>
@@ -416,12 +454,13 @@
     <!-- ======================= ОКНА ======================= -->
     <div id="overlay" class="overlay" hidden></div>
 
-    <div id="modal" class="modal" hidden>
-        <h3>Добавить вершину</h3>
+    <div id="modal" class="modal" role="dialog" aria-modal="true" aria-label="Добавить вершину" hidden>
+        <h3 id="addModalTitle">Добавить категорию</h3>
         <form id="addForm">
             <div class="field">
                 <label><input type="radio" id="type_category" name="node_type" value="category" checked> Категория</label>
                 <label><input type="radio" id="type_product" name="node_type" value="product"> Товар</label>
+                <label><input type="radio" id="type_kit" name="node_type" value="kit"> Набор</label>
             </div>
 
             <div class="field">
@@ -457,7 +496,7 @@
                     <input type="text" id="designation" name="designation">
                 </div>
 
-                <div class="field">
+                <div class="field" id="product_type_field">
                     <label for="product_type">Тип изделия:</label>
                     <select id="product_type" name="product_type">
                         <option value="material">Материал</option>
@@ -492,6 +531,13 @@
 
             </div>
 
+            <div class="field" id="kit_spec_field" hidden>
+                <label>Спецификация набора</label>
+                <div id="kitSpecRows"></div>
+                <button type="button" id="kitAddSpecRow">+ Добавить позицию</button>
+                <small class="muted">Выберите изделия, из которых состоит набор, и их количество. Позиции можно дополнить позже в разделе «Спецификация (BOM)».</small>
+            </div>
+
             <div class="modal-buttons">
                 <button type="button" class="cancel-btn">Отмена</button>
                 <button type="submit">Добавить</button>
@@ -499,7 +545,7 @@
         </form>
     </div>
 
-    <div id="moveModal" class="modal" hidden>
+    <div id="moveModal" class="modal" role="dialog" aria-modal="true" aria-label="Переместить вершину" hidden>
         <h3>Переместить вершину</h3>
         <form id="moveForm">
             <div class="field">
@@ -536,7 +582,7 @@
         </form>
     </div>
     <!-- Окно параметра конфигурации: вставить в home.html перед <article id="orderPrintDocument" ...> -->
-    <div id="paramModal" class="modal" hidden>
+    <div id="paramModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="paramModalTitle" hidden>
         <h3 id="paramModalTitle">Добавить параметр</h3>
         <form id="paramForm" novalidate>
             <div class="field">
@@ -574,7 +620,7 @@
 
             <div class="field" id="paramChoicesField" hidden>
                 <label for="paramChoices">Варианты (каждый с новой строки):</label>
-                <textarea id="paramChoices" rows="4" style="width:100%;box-sizing:border-box;padding:.4em .6em;font:inherit;border:1px solid #b8c4d6;border-radius:6px;"></textarea>
+                <textarea id="paramChoices" rows="4" style="width:100%;box-sizing:border-box;padding:.4em .6em;font:inherit;border:1px solid var(--border-input);border-radius:6px;"></textarea>
             </div>
 
             <p id="paramFormError" class="error" hidden></p>
@@ -587,12 +633,12 @@
     </div>
     <article id="orderPrintDocument" aria-label="Печатная форма заказа"></article>
 
-    <script src="{% static 'js/common.js' %}?v=202611080037"></script>
-    <script src="{% static 'js/home.js' %}?v=202612110300"></script>
-    <script src="{% static 'js/bom.js' %}?v=202611072219"></script>
-    <script src="{% static 'js/route.js' %}?v=202611210700"></script>
-    <script src="{% static 'js/configurator.js' %}?v=202612110430"></script>
-    <script src="{% static 'js/refs.js' %}?v=202612110620"></script>
+    <script src="{% static 'js/common.js' %}?v=202612161800"></script>
+    <script src="{% static 'js/home.js' %}?v=202612162200"></script>
+    <script src="{% static 'js/bom.js' %}?v=202612161800"></script>
+    <script src="{% static 'js/route.js' %}?v=202612161800"></script>
+    <script src="{% static 'js/configurator.js' %}?v=202612162100"></script>
+    <script src="{% static 'js/refs.js' %}?v=202612153000"></script>
     <script src="{% static 'js/refs_process.js' %}?v=202611180001"></script>
     <script>
         window.addEventListener('load', function () {

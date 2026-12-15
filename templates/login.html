@@ -5,7 +5,16 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Вход — Классификатор изделий</title>
-    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=202611081010">
+    <script>
+        (function () {
+            try {
+                if (localStorage.getItem('mispris-theme') === 'dark') {
+                    document.documentElement.setAttribute('data-theme', 'dark');
+                }
+            } catch (e) {}
+        })();
+    </script>
+    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=202612161900">
 </head>
 <body class="auth-body">
     <main class="auth-card">

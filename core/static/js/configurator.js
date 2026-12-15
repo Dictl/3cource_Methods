@@ -1,5 +1,6 @@
 var configState = { products: [], parameters: [], template: [], rules: [], functions: [], variants: [], hasTemplate: false, orderId: null, variantId: null, values: {}, orderVariantsReady: true,
-    slots: [], nodes: [], components: {}, slotCandidates: {}, defaultRules: [], checkReport: null, docsVariantId: null };
+    slots: [], nodes: [], components: {}, slotCandidates: {}, defaultRules: [], checkReport: null, docsVariantId: null,
+    orderEdit: null, currentOrder: null, pendingOrderProductId: null };
 
 // Тип значения параметра компонента (справочник) -> тип узла выражения
 var _SLOT_PARAM_TYPE_MAP = { int: 'number', real: 'number', str: 'text', enum: 'text' };
@@ -8,24 +9,227 @@ function configSlotByKey(key) {
     return configState.slots.find(function (slot) { return slot.key === key; });
 }
 
+// ---------- общие помощники заказов и конфигуратора ----------
+
+function configIsPrivileged() {
+    // После подтверждения заказа изменения доступны только суперпользователю
+    return document.body.classList.contains('superuser');
+}
+
+function orderIsLocked(order) {
+    return !!order && order.status === 'in_progress' && !configIsPrivileged();
+}
+
+function orderStatusLabel(status) {
+    return status === 'in_progress' ? 'В процессе' : 'Новый';
+}
+
+function goToTab(name) {
+    if (location.hash === '#' + name) {
+        showTab(name);
+    } else {
+        location.hash = name;
+    }
+}
+
+function updateOrderControlsLocked(order) {
+    var locked = orderIsLocked(order);
+    ['orderProductSelect', 'orderQuantity', 'orderVariantSelect'].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (el) el.disabled = locked;
+    });
+    var addBtn = document.getElementById('orderAddLine');
+    if (addBtn) addBtn.disabled = locked || !configState.orderVariantsReady;
+}
+
+function variantDescription(variant) {
+    var params = Object.keys(variant.parameters || {}).map(function (key) {
+        var parameter = (configState.template || []).find(function (item) { return item.key === key; });
+        var value = variant.parameters[key];
+        return (parameter ? parameter.label : key) + ': '
+            + (value === null ? '—' : typeof value === 'object' ? JSON.stringify(value) : String(value));
+    }).join('; ');
+    return '№' + variant.id + (params ? ' — ' + params : '');
+}
+
+function applyConfigVariantSelection(variantId) {
+    var variant = (configState.variants || []).find(function (v) { return Number(v.id) === Number(variantId); });
+    if (!variant) return;
+    configState.values = Object.assign({}, variant.parameters || {});
+    renderConfigParameters(configState.values);
+    var components = {};
+    (variant.components || []).forEach(function (c) { if (c.slot_key) components[c.slot_key] = c.component_id; });
+    configState.components = components;
+    document.querySelectorAll('#configComponents [data-component-slot]').forEach(function (sel) {
+        var key = sel.dataset.componentSlot;
+        var value = components[key];
+        if (value != null && Array.prototype.some.call(sel.options, function (o) { return o.value === String(value); })) {
+            sel.value = String(value);
+        } else {
+            sel.value = '';
+        }
+    });
+    collectConfigValues();
+    runConfigCheck();
+}
+
+function clearOrderEditExistingSelection() {
+    var ctx = configState.orderEdit;
+    if (!ctx) return;
+    var sel = document.getElementById('configExistingVariantSelect');
+    if (sel && sel.value) {
+        sel.value = '';
+        ctx.selectedVariantId = null;
+    }
+}
+
+function cancelOrderEditContext() {
+    var ctx = configState.orderEdit;
+    configState.orderEdit = null;
+    renderOrderEditContext();
+    if (ctx) {
+        configState.orderId = ctx.orderId;
+        goToTab('orders');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+}
+
+function renderOrderEditContext() {
+    var box = document.getElementById('configOrderEditBox');
+    if (!box) return;
+    var ctx = configState.orderEdit;
+    if (!ctx) { box.hidden = true; box.innerHTML = ''; return; }
+    var product = (configState.products || []).find(function (p) { return Number(p.id) === Number(ctx.productId); });
+    var variants = configState.variants || [];
+    var selected = ctx.selectedVariantId ? String(ctx.selectedVariantId) : '';
+    var options = '<option value="">— Создать новую конфигурацию —</option>' + variants.map(function (v) {
+        return '<option value="' + v.id + '"' + (String(v.id) === selected ? ' selected' : '') + '>'
+            + escapeHtml(variantDescription(v)) + '</option>';
+    }).join('');
+    var modeLabel = ctx.lineId ? 'Редактирование позиции заказа' : 'Новая позиция заказа';
+    var productLabel = product
+        ? (product.designation ? product.designation + ' — ' : '') + product.name
+        : ('изделие id=' + ctx.productId);
+    box.hidden = false;
+    box.innerHTML = '<div class="order-edit-head"><strong>' + escapeHtml(modeLabel) + '</strong>'
+        + '<button type="button" class="small" id="configOrderEditCancel">Отмена</button></div>'
+        + '<p class="hint">Изделие: ' + escapeHtml(productLabel)
+        + (ctx.quantity ? ', количество: ' + escapeHtml(String(ctx.quantity)) : '') + '</p>'
+        + '<div class="form-row"><label for="configExistingVariantSelect">Вариант исполнения:</label>'
+        + '<select id="configExistingVariantSelect">' + options + '</select></div>'
+        + '<p class="hint">Выберите существующую конфигурацию или «Создать новую конфигурацию», заполните параметры и нажмите «Подтвердить конфигурацию».</p>';
+    var select = document.getElementById('configExistingVariantSelect');
+    if (!selected || !variants.some(function (v) { return String(v.id) === selected; })) {
+        select.value = '';
+    } else {
+        select.value = selected;
+    }
+    select.addEventListener('change', function () {
+        ctx.selectedVariantId = this.value ? Number(this.value) : null;
+        if (this.value) applyConfigVariantSelection(Number(this.value));
+    });
+    document.getElementById('configOrderEditCancel').addEventListener('click', cancelOrderEditContext);
+    if (select.value) applyConfigVariantSelection(Number(select.value));
+}
+
+function openConfiguratorForOrderLine(orderId, lineId, productId, variantId) {
+    return apiRequest('/api/configuration/' + productId + '/').then(function (data) {
+        if (!data.has_template) {
+            showMessage('Для этого изделия не настроен шаблон конфигурации', 'error');
+            return;
+        }
+        configState.orderEdit = {
+            orderId: Number(orderId), lineId: lineId ? Number(lineId) : null,
+            productId: Number(productId), quantity: null,
+            selectedVariantId: variantId ? Number(variantId) : null
+        };
+        configState.orderId = Number(orderId);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        goToTab('configurator');
+    }).catch(function (error) { showMessage(error.message, 'error'); });
+}
+
+function openConfiguratorForNewOrderLine(orderId, productId, quantity) {
+    configState.orderEdit = {
+        orderId: Number(orderId), lineId: null,
+        productId: Number(productId), quantity: Number(quantity),
+        selectedVariantId: null
+    };
+    configState.orderId = Number(orderId);
+    configState.orderVariantsReady = true;
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    goToTab('configurator');
+}
+
 function configClassOptions(selectedId) {
+    // В свёрнутом виде выбранный класс показываем без отступа, а в раскрытом списке — с отступами по уровню дерева
     return '<option value="">— Класс —</option>' + configState.nodes.map(function (n) {
-        return '<option value="' + n.id + '"' + (String(selectedId) === String(n.id) ? ' selected' : '') + '>' +
-            new Array(n.level + 1).join('&nbsp;&nbsp;&nbsp;') + escapeHtml(n.name) + '</option>';
+        var name = escapeHtml(String(n.name));
+        return '<option value="' + n.id + '" data-level="' + n.level + '" data-name="' + name + '"' +
+            (String(selectedId) === String(n.id) ? ' selected' : '') + '>' + name + '</option>';
     }).join('');
 }
 
+function setSlotClassOptionsIndent(select, indented) {
+    if (!select || !select.options) return;
+    Array.prototype.forEach.call(select.options, function (option) {
+        if (option.dataset.level === undefined) return;
+        var level = Number(option.dataset.level) || 0;
+        var name = option.dataset.name !== undefined ? option.dataset.name : option.textContent;
+        // Выбранный пункт не сдвигаем, чтобы в свёрнутом поле не появлялся отступ
+        var prefix = indented && option.index !== select.selectedIndex
+            ? new Array(level + 1).join('\u00a0\u00a0\u00a0') : '';
+        var next = prefix + name;
+        if (option.textContent !== next) option.textContent = next;
+    });
+}
+
 tabLoaders.configurator = function () {
-    Promise.all([apiRequest('/api/products/'), apiRequest('/api/orders/'), apiRequest('/api/orders/next-number/'), apiRequest('/api/tree/'), apiRequest('/api/parameters/')]).then(function (results) {
+    Promise.all([apiRequest('/api/products/'), apiRequest('/api/tree/'), apiRequest('/api/parameters/')]).then(function (results) {
         configState.products = results[0];
-        configState.nodes = results[3];
-        configState.parameters = results[4] || [];
+        configState.nodes = results[1];
+        configState.parameters = results[2] || [];
         fillConfigProductSelects();
-        renderOrders(results[1]);
-        document.getElementById('orderNumber').value = results[2].number;
-        setOrderDueDateDefaults();
+        // Если конфигуратор открыт из позиции заказа — сразу выбираем её изделие
+        if (configState.orderEdit && configState.orderEdit.productId) {
+            var editProductId = Number(configState.orderEdit.productId);
+            var configSelect = document.getElementById('configProductSelect');
+            if (configState.products.some(function (p) { return Number(p.id) === editProductId; })) {
+                configSelect.value = String(editProductId);
+                renderOrderEditContext();
+                loadConfigProduct(editProductId);
+            }
+        }
         loadConfigTemplates();
         loadDefaultRules();
+    }).catch(function (error) { showMessage(error.message, 'error'); });
+};
+
+// Вкладка «Заказы»: заказы, список изделий для добавления в заказ, номер и срок заказа
+tabLoaders.orders = function () {
+    configState.orderEdit = null;
+    renderOrderEditContext();
+    Promise.all([apiRequest('/api/products/'), apiRequest('/api/orders/'), apiRequest('/api/orders/next-number/')]).then(function (results) {
+        configState.products = results[0];
+        fillConfigProductSelects();
+        renderOrders(results[1]);
+        if (configState.pendingOrderProductId) {
+            var pendingProductId = String(configState.pendingOrderProductId);
+            configState.pendingOrderProductId = null;
+            var productSelectEl = document.getElementById('orderProductSelect');
+            if (productSelectEl && Array.prototype.some.call(productSelectEl.options, function (option) { return option.value === pendingProductId; })) {
+                productSelectEl.value = pendingProductId;
+                productSelectEl.dispatchEvent(new Event('change'));
+                productSelectEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+        }
+        document.getElementById('orderNumber').value = results[2].number;
+        prefillOrderContact(false);
+        setOrderDueDateDefaults();
+        if (configState.orderId) return loadOrderDetail();
+        configState.currentOrder = null;
+        document.getElementById('orderLines').innerHTML = '';
+        updateOrderControlsLocked(null);
     }).catch(function (error) { showMessage(error.message, 'error'); });
 };
 
@@ -77,13 +281,15 @@ function loadOrderVariants(productId) {
     var wrap = document.getElementById('orderVariantWrap');
     var select = document.getElementById('orderVariantSelect');
     var addButton = document.getElementById('orderAddLine');
+    var locked = orderIsLocked(configState.currentOrder);
     configState.orderVariantsReady = false;
     addButton.disabled = true;
     if (!productId) {
         wrap.hidden = true;
         select.innerHTML = '<option value="">— По параметрам конфигуратора —</option>';
+        select.disabled = locked;
         configState.orderVariantsReady = true;
-        addButton.disabled = false;
+        addButton.disabled = locked;
         return Promise.resolve();
     }
     wrap.hidden = true;
@@ -98,16 +304,19 @@ function loadOrderVariants(productId) {
             select.innerHTML = '<option value="">— Без варианта —</option>';
         } else {
             wrap.hidden = false;
-            select.innerHTML = '<option value="">— Создать по параметрам конфигуратора —</option>' + results[1].map(function (variant) {
+            var variants = results[1] || [];
+            var variantsHtml = variants.map(function (variant) {
                 var labels = Object.keys(variant.parameters || {}).map(function (key) {
                     var parameter = results[0].template.find(function (item) { return item.key === key; });
                     return (parameter ? parameter.label : key) + ': ' + String(variant.parameters[key]);
                 }).join('; ');
                 return '<option value="' + variant.id + '">№' + variant.id + (labels ? ' — ' + escapeHtml(labels) : '') + '</option>';
             }).join('');
+            select.innerHTML = variantsHtml + '<option value="">— Создать новую конфигурацию —</option>';
         }
         configState.orderVariantsReady = true;
-        addButton.disabled = false;
+        select.disabled = orderIsLocked(configState.currentOrder);
+        addButton.disabled = orderIsLocked(configState.currentOrder);
     });
 }
 
@@ -117,25 +326,16 @@ function fillConfigProductSelects() {
     var previous = configSelect.value;
     configSelect.innerHTML = '<option value="">— Выберите изделие —</option>';
     orderSelect.innerHTML = '<option value="">— Выберите изделие —</option>';
-    var configurable = 0;
     configState.products.forEach(function (product) {
         var option = '<option value="' + product.id + '">' + escapeHtml(product.name) + '</option>';
         orderSelect.insertAdjacentHTML('beforeend', option);
         // Конфигуратор — для изделий, у которых может быть состав.
         if (['part', 'assembly', 'kit', 'complex'].indexOf(product.product_type) !== -1) {
-            configurable += 1;
             configSelect.insertAdjacentHTML('beforeend', option);
         }
     });
     if (previous && configSelect.querySelector('option[value="' + previous + '"]')) {
         configSelect.value = previous;
-    }
-    var hint = document.getElementById('configProductHint');
-    if (hint) {
-        hint.textContent = configState.products.length
-            ? 'Доступны изделия с составом (детали, сборки, комплекты): ' + configurable +
-              ' из ' + configState.products.length + '. Материалы и покупные — только компоненты.'
-            : '';
     }
 }
 
@@ -173,7 +373,7 @@ function renderConfigParameters(values) {
         }
         return '<div class="form-row"><label for="' + id + '">' + escapeHtml(String(p.label) + configRangeHint(p)) + '</label>' + input + '<button type="button" data-edit-param="' + i + '">Изменить</button><button type="button" class="danger" data-remove-param="' + i + '">Удалить</button></div>';
     }).join('');
-    box.querySelectorAll('[data-param]').forEach(function (input) { input.addEventListener('change', function () { configState.values[input.dataset.param] = parseConfigValue(input); runConfigCheck(); }); });
+    box.querySelectorAll('[data-param]').forEach(function (input) { input.addEventListener('change', function () { configState.values[input.dataset.param] = parseConfigValue(input); clearOrderEditExistingSelection(); runConfigCheck(); }); });
 }
 
 function parseConfigValue(input) {
@@ -943,6 +1143,7 @@ function renderConfigVariants(variants) {
                 (variant.used_in_order ? ' disabled title="Вариант используется в заказе"' : '') + '>Удалить</button>';
         } }
     ], variants, 'Для этого изделия ещё не созданы варианты исполнения');
+    if (typeof renderOrderEditContext === 'function') renderOrderEditContext();
 }
 
 document.getElementById('configVariants').addEventListener('click', function (e) {
@@ -1019,6 +1220,12 @@ function renderConfigSlots() {
             '<label class="inline-label">Кол-во <input type="number" data-slot-quantity="' + i + '" min="0.000001" step="any" value="' + (slot.quantity != null ? slot.quantity : 1) + '"></label>' +
             '<button type="button" class="danger" data-remove-slot="' + i + '">Удалить</button></div>';
     }).join('');
+    // Фиксируем ширину списков классов: подстановка отступов при открытии не должна менять размер ячейки
+    box.querySelectorAll('select[data-slot-class]').forEach(function (select) {
+        var width = Math.ceil(select.getBoundingClientRect().width);
+        if (width > 0) select.style.width = width + 'px';
+    });
+    if (typeof applyReadOnlyFields === 'function') applyReadOnlyFields(box);
 }
 
 document.getElementById('configAddSlot').addEventListener('click', function () {
@@ -1034,9 +1241,31 @@ document.getElementById('configSlots').addEventListener('input', function (e) {
     if (t.dataset.slotQuantity !== undefined) { i = Number(t.dataset.slotQuantity); configState.slots[i].quantity = t.value === '' ? 1 : Number(t.value); }
 });
 
+document.getElementById('configSlots').addEventListener('mousedown', function (e) {
+    var select = e.target.closest ? e.target.closest('select[data-slot-class]') : null;
+    if (select) setSlotClassOptionsIndent(select, true);
+});
+
+document.getElementById('configSlots').addEventListener('keydown', function (e) {
+    if (!e.target.matches || !e.target.matches('select[data-slot-class]')) return;
+    if (['ArrowDown', 'ArrowUp', 'Enter', ' ', 'Home', 'End'].indexOf(e.key) !== -1) {
+        setSlotClassOptionsIndent(e.target, true);
+    }
+});
+
+document.getElementById('configSlots').addEventListener('focusout', function (e) {
+    if (e.target.matches && e.target.matches('select[data-slot-class]')) {
+        setSlotClassOptionsIndent(e.target, false);
+    }
+});
+
 document.getElementById('configSlots').addEventListener('change', function (e) {
     var t = e.target, i;
-    if (t.dataset.slotClass !== undefined) { i = Number(t.dataset.slotClass); configState.slots[i].classifier_node_id = t.value ? Number(t.value) : ''; }
+    if (t.dataset.slotClass !== undefined) {
+        i = Number(t.dataset.slotClass);
+        configState.slots[i].classifier_node_id = t.value ? Number(t.value) : '';
+        setSlotClassOptionsIndent(t, false);
+    }
     if (t.dataset.slotRequired !== undefined) { i = Number(t.dataset.slotRequired); configState.slots[i].is_required = t.checked; }
 });
 
@@ -1059,12 +1288,46 @@ function loadSlotCandidates() {
     }));
 }
 
+function fitConfigComponentRows() {
+    var box = document.getElementById('configComponents');
+    if (!box) return;
+    var rows = Array.prototype.slice.call(box.querySelectorAll('.config-component-row'));
+    if (!rows.length) {
+        box.style.removeProperty('--config-component-label-w');
+        box.style.removeProperty('--config-component-select-w');
+        return;
+    }
+    var maxLabel = 0, maxSelect = 0;
+    rows.forEach(function (row) {
+        var label = row.querySelector('label');
+        var select = row.querySelector('select');
+        if (label) {
+            var range = document.createRange();
+            range.selectNodeContents(label);
+            maxLabel = Math.max(maxLabel, range.getBoundingClientRect().width);
+        }
+        if (select) {
+            select.style.width = 'max-content';
+            select.style.maxWidth = 'none';
+            maxSelect = Math.max(maxSelect, select.getBoundingClientRect().width);
+        }
+    });
+    rows.forEach(function (row) {
+        var select = row.querySelector('select');
+        if (select) { select.style.width = ''; select.style.maxWidth = ''; }
+    });
+    if (maxLabel > 0) box.style.setProperty('--config-component-label-w', Math.ceil(maxLabel + 4) + 'px');
+    if (maxSelect > 0) box.style.setProperty('--config-component-select-w', Math.ceil(maxSelect) + 'px');
+}
+
 function renderConfigComponents() {
     var box = document.getElementById('configComponents');
     if (!configState.slots.length) {
         box.innerHTML = document.getElementById('configProductSelect').value
             ? '<p class="muted">Позиций сборки нет: добавьте слоты в блоке «Позиции сборки (слоты)» и сохраните шаблон.</p>'
             : '';
+        box.style.removeProperty('--config-component-label-w');
+        box.style.removeProperty('--config-component-select-w');
         return;
     }
     box.innerHTML = configState.slots.map(function (slot) {
@@ -1074,17 +1337,19 @@ function renderConfigComponents() {
             return '<option value="' + p.id + '"' + (String(selected) === String(p.id) ? ' selected' : '') + '>' +
                 escapeHtml(p.name) + (p.designation ? ' (' + escapeHtml(p.designation) + ')' : '') + '</option>';
         }).join('');
-        return '<div class="form-row"><label>' + escapeHtml(slot.label) +
+        return '<div class="form-row config-component-row"><label>' + escapeHtml(slot.label) +
             (slot.is_required ? ' <span class="muted">(обязательно)</span>' : ' <span class="muted">(необязательно)</span>') +
             ' <span class="muted">' + escapeHtml(slot.classifier_node_name || '') + ', кол-во ' + escapeHtml(String(slot.quantity)) + '</span></label>' +
             '<select data-component-slot="' + escapeHtml(slot.key) + '">' + options + '</select></div>';
     }).join('');
+    fitConfigComponentRows();
 }
 
 document.getElementById('configComponents').addEventListener('change', function (e) {
     var key = e.target.dataset.componentSlot;
     if (key === undefined) return;
     configState.components[key] = e.target.value ? Number(e.target.value) : null;
+    clearOrderEditExistingSelection();
     runConfigCheck();
 });
 
@@ -1449,6 +1714,20 @@ function renderConfigTemplates(templates) {
     ], templates, 'Типовых изделий пока нет. Выберите изделие ниже, добавьте параметры и сохраните шаблон');
 }
 
+function initConfigTemplatesCollapse() {
+    var toggle = document.getElementById('configTemplatesToggle');
+    var body = document.getElementById('configTemplatesBody');
+    if (!toggle || !body) return;
+    toggle.setAttribute('aria-expanded', 'false');
+    body.hidden = true;
+    toggle.addEventListener('click', function () {
+        var expanded = toggle.getAttribute('aria-expanded') === 'true';
+        toggle.setAttribute('aria-expanded', expanded ? 'false' : 'true');
+        body.hidden = expanded;
+    });
+}
+initConfigTemplatesCollapse();
+
 document.getElementById('configTemplates').addEventListener('click', function (e) {
     var editId = e.target.dataset.editTemplate, deleteId = e.target.dataset.deleteTemplate;
     if (editId) {
@@ -1487,6 +1766,20 @@ function showParamError(text) {
     box.hidden = !text;
 }
 
+function highlightParamFormError(text) {
+    ['paramKey', 'paramLabel', 'paramMin', 'paramMax', 'paramChoices'].forEach(function (id) {
+        clearFieldError(paramEl(id));
+    });
+    if (!text) return;
+    if (/Ключ/i.test(text)) markFieldError(paramEl('paramKey'), text);
+    else if (/название/i.test(text)) markFieldError(paramEl('paramLabel'), text);
+    else if (/вариант/i.test(text)) markFieldError(paramEl('paramChoices'), text);
+    else if (/числ|Границ|цел|Минимум|максимум/i.test(text)) {
+        markFieldError(paramEl('paramMin'), text);
+        markFieldError(paramEl('paramMax'), text);
+    }
+}
+
 function openParamModal(index) {
     if (!paramEl('configProductSelect').value) { showMessage('Сначала выберите изделие', 'error'); return; }
     var editing = index !== undefined && index !== null;
@@ -1502,6 +1795,7 @@ function openParamModal(index) {
     paramEl('paramMax').value = p.max !== undefined && p.max !== null ? p.max : '';
     paramEl('paramChoices').value = (p.choices || []).join('\n');
     showParamError('');
+    highlightParamFormError('');
     syncParamTypeFields();
     paramEl('overlay').hidden = false;
     paramEl('paramModal').hidden = false;
@@ -1542,7 +1836,13 @@ function readParamForm() {
     return p;
 }
 
-paramEl('configProductSelect').addEventListener('change', function () { loadConfigProduct(this.value); });
+paramEl('configProductSelect').addEventListener('change', function () {
+    if (configState.orderEdit && String(configState.orderEdit.productId) !== String(this.value)) {
+        configState.orderEdit = null;
+        renderOrderEditContext();
+    }
+    loadConfigProduct(this.value);
+});
 paramEl('configAddParameter').addEventListener('click', function () { openParamModal(); });
 paramEl('paramType').addEventListener('change', syncParamTypeFields);
 paramEl('paramCancel').addEventListener('click', closeParamModal);
@@ -1551,7 +1851,7 @@ document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !p
 paramEl('paramForm').addEventListener('submit', function (e) {
     e.preventDefault();
     var result = readParamForm();
-    if (typeof result === 'string') { showParamError(result); return; }
+    if (typeof result === 'string') { showParamError(result); highlightParamFormError(result); return; }
     var editing = paramModalState.index !== null;
     if (editing) {
         if (configState.template[paramModalState.index].type !== result.type) delete configState.values[result.key];
@@ -1874,19 +2174,67 @@ document.getElementById('configRules').addEventListener('click', function (e) {
         loadConfigTemplates();
     }).catch(function (error) { showMessage(error.message, 'error'); });
 });
-document.getElementById('configValidate').addEventListener('click', function () {
-    var productId = Number(document.getElementById('configProductSelect').value);
-    if (!productId) { showMessage('Выберите изделие', 'error'); return; }
-    configState.variantId = null;
-    runConfigCheck().then(function () {
-        var report = configState.checkReport;
-        if (report) showMessage(report.valid ? 'Конфигурация допустима' : 'Конфигурация не прошла проверку', report.valid ? 'success' : 'error');
+// Подтвердить конфигурацию: сохранить вариант и (если конфигуратор открыт из заказа)
+// применить его к позиции заказа и вернуться на страницу заказа
+function assignOrderEditVariant(variantId) {
+    var ctx = configState.orderEdit;
+    if (!ctx) {
+        showMessage('Конфигурация подтверждена: вариант исполнения №' + variantId);
+        return Promise.resolve();
+    }
+    var request;
+    if (ctx.lineId) {
+        request = apiRequest('/api/orders/lines/' + ctx.lineId + '/', 'PUT', { variant_id: variantId });
+    } else {
+        request = apiRequest('/api/orders/' + ctx.orderId + '/lines/', 'POST', {
+            product_id: ctx.productId, variant_id: variantId, quantity: ctx.quantity
+        });
+    }
+    return request.then(function () {
+        var orderId = ctx.orderId;
+        configState.orderId = orderId;
+        configState.orderEdit = null;
+        renderOrderEditContext();
+        goToTab('orders');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        showMessage('Конфигурация подтверждена и сохранена в заказе');
     });
-});
-document.getElementById('configCreateVariant').addEventListener('click', function () {
+}
+
+document.getElementById('configConfirmVariant').addEventListener('click', function () {
     var productId = Number(document.getElementById('configProductSelect').value);
     if (!productId) { showMessage('Выберите изделие', 'error'); return; }
-    apiRequest('/api/configuration/variants/', 'POST', { product_id: productId, parameters: collectConfigValues(), components: collectConfigComponents() }).then(function (variant) { configState.variantId = variant.id; showMessage('Вариант исполнения №' + variant.id + ' создан'); return Promise.all([loadConfigVariants(productId), loadConfigTemplates()]); }).catch(function (error) { showMessage(error.message, 'error'); });
+    var ctx = configState.orderEdit;
+    var existingSelect = document.getElementById('configExistingVariantSelect');
+    var existingVariantId = ctx && existingSelect && existingSelect.value ? Number(existingSelect.value) : null;
+    if (existingVariantId) {
+        assignOrderEditVariant(existingVariantId).catch(function (error) { showMessage(error.message, 'error'); });
+        return;
+    }
+    if (!configState.hasTemplate) {
+        showMessage('Для изделия не настроен шаблон конфигурации', 'error');
+        return;
+    }
+    var parameters = collectConfigValues();
+    var components = collectConfigComponents();
+    apiRequest('/api/configuration/check/', 'POST', {
+        product_id: productId, parameters: parameters, components: components
+    }).then(function (report) {
+        configState.checkReport = report;
+        renderConfigCheckReport(report);
+        if (!report.valid) {
+            throw new Error('Конфигурация не прошла проверку: нарушений — ' + report.issues.length);
+        }
+        return apiRequest('/api/configuration/variants/', 'POST', {
+            product_id: productId, parameters: parameters, components: components
+        });
+    }).then(function (variant) {
+        configState.variantId = variant.id;
+        showMessage('Вариант исполнения №' + variant.id + ' создан');
+        return Promise.all([loadConfigVariants(productId), loadConfigTemplates()]).then(function () {
+            return assignOrderEditVariant(variant.id);
+        });
+    }).catch(function (error) { showMessage(error.message, 'error'); });
 });
 
 // ---------- заказы ----------
@@ -1897,6 +2245,29 @@ function isValidOrderContact(value) {
     if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contact)) return true;
     var digits = contact.replace(/\D/g, '');
     return /^[\d\s()+-]+$/.test(contact) && digits.length >= 10 && digits.length <= 15;
+}
+
+// Переход из карточки товара во вкладку «Заказы» с выбором этого товара в списке
+function openOrderForProduct(productId) {
+    configState.pendingOrderProductId = Number(productId) || null;
+    if (location.hash === '#orders') {
+        showTab('orders');
+    } else {
+        location.hash = 'orders';
+    }
+}
+
+function orderOwnerName() {
+    return (document.body.getAttribute('data-user-name') || '').trim();
+}
+
+// Обычному пользователю имя контактного лица подставляется из профиля, но остаётся редактируемым
+function prefillOrderContact(force) {
+    if (isSuperuser()) return;
+    var input = document.getElementById('orderContact');
+    var name = orderOwnerName();
+    if (!input || !name) return;
+    if (force || !input.value.trim()) input.value = name;
 }
 
 document.getElementById('orderForm').addEventListener('submit', function (e) {
@@ -1922,6 +2293,7 @@ document.getElementById('orderForm').addEventListener('submit', function (e) {
     apiRequest('/api/orders/create/', 'POST', { organization: organization.value, contact: contactPerson.value, contact_info: contactInfo.value, due_date: dueDate.value }).then(function (order) {
         configState.orderId = order.id;
         e.target.reset();
+        prefillOrderContact(true);
         setOrderDueDateDefaults();
         loadNextOrderNumber();
         loadOrders();
@@ -1943,7 +2315,22 @@ function renderOrders(orders) {
     configState.orders = orders;
     var select = document.getElementById('orderSelect');
     select.innerHTML = '<option value="">— Выберите заказ —</option>' + orders.map(function (o) { return '<option value="' + o.id + '" ' + (o.id === configState.orderId ? 'selected' : '') + '>' + escapeHtml(o.number) + ' — ' + escapeHtml(o.organization) + '</option>'; }).join('');
-    document.getElementById('ordersList').innerHTML = renderTable([{ title: 'Заказ', render: function (o) { return escapeHtml(o.number); } }, { title: 'Организация', render: function (o) { return escapeHtml(o.organization || '—'); } }, { title: 'Срок', render: function (o) { return escapeHtml(o.due_date || '—'); } }, { title: 'Действия', render: function (o) { return '<button type="button" data-open-order="' + o.id + '">Состав</button> <button type="button" class="danger" data-delete-order="' + o.id + '" title="Удалить заказ вместе с его позициями">Удалить</button>'; } }], orders, 'Заказов пока нет');
+    document.getElementById('ordersList').innerHTML = renderTable([
+        { title: 'Заказ', render: function (o) { return escapeHtml(o.number); } },
+        { title: 'Организация', render: function (o) { return escapeHtml(o.organization || '—'); } },
+        { title: 'Срок', render: function (o) { return escapeHtml(o.due_date || '—'); } },
+        { title: 'Статус', render: function (o) {
+            return '<span class="order-status-badge ' + (o.status === 'in_progress' ? 'status-in-progress' : 'status-new') + '">'
+                + orderStatusLabel(o.status) + '</span>';
+        } },
+        { title: 'Действия', render: function (o) {
+            var locked = orderIsLocked(o);
+            return '<button type="button" data-open-order="' + o.id + '">Состав</button> '
+                + '<button type="button" class="danger" data-delete-order="' + o.id + '"'
+                + (locked ? ' disabled title="Заказ в процессе — изменения доступны только суперпользователю"'
+                          : ' title="Удалить заказ вместе с его позициями"') + '>Удалить</button>';
+        } }
+    ], orders, 'Заказов пока нет');
 }
 document.getElementById('orderSelect').addEventListener('change', function () { configState.orderId = Number(this.value) || null; loadOrderDetail(); });
 document.getElementById('ordersList').addEventListener('click', function (e) {
@@ -1964,25 +2351,49 @@ document.getElementById('ordersList').addEventListener('click', function (e) {
 });
 function loadOrderDetail() {
     var orderId = configState.orderId;
-    if (!orderId) { document.getElementById('orderLines').innerHTML = ''; return; }
+    if (!orderId) {
+        configState.currentOrder = null;
+        document.getElementById('orderLines').innerHTML = '';
+        updateOrderControlsLocked(null);
+        return;
+    }
     document.getElementById('orderSelect').value = orderId;
     return apiRequest('/api/orders/' + orderId + '/').then(function (order) {
         if (configState.orderId !== orderId) return;
+        configState.currentOrder = order;
+        var locked = orderIsLocked(order);
+        updateOrderControlsLocked(order);
+        var lockTitle = ' title="Заказ в процессе — изменения доступны только суперпользователю"';
         var variantLabels = { fat: 'Массовая доля жира, %', state: 'Состояние', weight: 'Масса куска, кг' };
         var linesHtml = renderTable([
             { title: 'Изделие', render: function (r) { return escapeHtml(r.product_name); } },
             { title: 'Вариант исполнения', render: function (r) {
-                if (!r.variant_id) return '<span class="muted">Без варианта</span>';
-                var parameters = Object.entries(r.parameters || {}).map(function (entry) {
-                    return '<span class="order-param"><strong>' + escapeHtml(variantLabels[entry[0]] || entry[0]) + ':</strong> ' + escapeHtml(String(entry[1])) + '</span>';
-                }).join('');
-                return '<strong>№ ' + escapeHtml(String(r.variant_id)) + '</strong>' + (parameters ? '<div class="order-variant-params">' + parameters + '</div>' : '');
+                var label = '<span class="muted">Без варианта</span>';
+                if (r.variant_id) {
+                    var parameters = Object.entries(r.parameters || {}).map(function (entry) {
+                        return '<span class="order-param"><strong>' + escapeHtml(variantLabels[entry[0]] || entry[0]) + ':</strong> ' + escapeHtml(String(entry[1])) + '</span>';
+                    }).join('');
+                    label = '<strong>№ ' + escapeHtml(String(r.variant_id)) + '</strong>' + (parameters ? '<div class="order-variant-params">' + parameters + '</div>' : '');
+                }
+                return '<div class="order-variant-cell"><div class="order-variant-label">' + label + '</div>'
+                    + '<button type="button" class="small order-line-edit" data-edit-line-variant="' + r.id + '"'
+                    + ' data-product-id="' + r.product_id + '" data-variant-id="' + (r.variant_id || '') + '"'
+                    + (locked ? ' disabled' + lockTitle : ' title="Изменить вариант исполнения"') + '>Изменить</button></div>';
             } },
             { title: 'Количество', render: function (r) {
-                return '<div class="order-line-actions"><input type="number" min="1" step="1" value="' + r.quantity + '" data-quantity="' + r.id + '" aria-label="Количество"><button type="button" class="danger" data-delete-line="' + r.id + '" title="Удалить позицию заказа">Удалить</button></div>';
+                return '<div class="order-line-actions"><input type="number" min="1" step="1" value="' + r.quantity + '" data-quantity="' + r.id + '" aria-label="Количество"' + (locked ? ' disabled' : '') + '><button type="button" class="danger" data-delete-line="' + r.id + '" title="Удалить позицию заказа"' + (locked ? ' disabled' + lockTitle : '') + '>Удалить</button></div>';
             } }
         ], order.lines, 'Позиции заказа не добавлены', 'order-lines-table');
-        document.getElementById('orderLines').innerHTML = '<div class="order-document"><div class="order-document-header"><h4>Заказ ' + escapeHtml(order.number) + '</h4><div class="order-document-actions"><button type="button" data-print-order>Печатная форма</button><button type="button" class="danger" data-delete-order="' + order.id + '" title="Удалить заказ вместе с его позициями">Удалить заказ</button></div></div><h5>Состав заказа</h5>' + linesHtml + '</div>';
+        var statusBadge = '<span class="order-status-badge ' + (order.status === 'in_progress' ? 'status-in-progress' : 'status-new') + '">'
+            + orderStatusLabel(order.status) + '</span>';
+        var confirmBtn = order.status !== 'in_progress'
+            ? '<button type="button" class="primary" data-confirm-order="' + order.id + '" title="Подтвердить заказ и перевести его в процесс">Подтвердить заказ</button>'
+            : '';
+        var deleteOrderBtn = '<button type="button" class="danger" data-delete-order="' + order.id + '" title="Удалить заказ вместе с его позициями"' + (locked ? ' disabled' : '') + '>Удалить заказ</button>';
+        document.getElementById('orderLines').innerHTML = '<div class="order-document"><div class="order-document-header"><h4>Заказ ' + escapeHtml(order.number)
+            + statusBadge + '</h4><div class="order-document-actions">' + confirmBtn
+            + '<button type="button" data-print-order>Печатная форма</button>' + deleteOrderBtn
+            + '</div></div><h5>Состав заказа</h5>' + linesHtml + '</div>';
     }).catch(function (error) { showMessage(error.message, 'error'); });
 }
 document.getElementById('orderProductSelect').addEventListener('change', function () {
@@ -1991,9 +2402,13 @@ document.getElementById('orderProductSelect').addEventListener('change', functio
 
 document.getElementById('orderAddLine').addEventListener('click', function () {
     var productId = Number(document.getElementById('orderProductSelect').value);
-    var selectedVariantId = Number(document.getElementById('orderVariantSelect').value) || null;
-    var selected = document.getElementById('configProductSelect').value;
+    var variantValue = document.getElementById('orderVariantSelect').value;
+    var selectedVariantId = variantValue ? Number(variantValue) : null;
     if (!configState.orderId || !productId) { showMessage('Выберите заказ и изделие', 'error'); return; }
+    if (orderIsLocked(configState.currentOrder)) {
+        showMessage('Заказ в процессе — изменения доступны только суперпользователю', 'error');
+        return;
+    }
     if (!configState.orderVariantsReady) { showMessage('Дождитесь загрузки вариантов исполнения', 'error'); return; }
     var orderId = configState.orderId;
     var quantity = Number(document.getElementById('orderQuantity').value);
@@ -2002,31 +2417,36 @@ document.getElementById('orderAddLine').addEventListener('click', function () {
     var productSelect = document.getElementById('orderProductSelect');
     addButton.disabled = true;
     productSelect.disabled = true;
-    var parameters = Number(selected) === productId ? collectConfigValues() : null;
-    var components = Number(selected) === productId ? collectConfigComponents() : {};
+    function restoreAddControls() {
+        productSelect.disabled = orderIsLocked(configState.currentOrder);
+        addButton.disabled = orderIsLocked(configState.currentOrder) || !configState.orderVariantsReady;
+    }
+    if (selectedVariantId) {
+        apiRequest('/api/orders/' + orderId + '/lines/', 'POST', {
+            product_id: productId, quantity: quantity, variant_id: selectedVariantId
+        }).then(loadOrderDetail).then(loadConfigTemplates).then(function () {
+            showMessage('Позиция добавлена в заказ');
+        }).catch(function (error) {
+            showMessage(error.message, 'error');
+        }).then(restoreAddControls);
+        return;
+    }
     apiRequest('/api/configuration/' + productId + '/').then(function (data) {
-        if (!data.has_template) return null;
-        if (selectedVariantId) return { id: selectedVariantId };
-        if (parameters === null) {
-            var selector = document.getElementById('configProductSelect');
-            selector.value = productId;
-            loadConfigProduct(productId);
-            throw new Error('Заполните параметры типового изделия или выберите готовый вариант');
+        if (data.has_template) {
+            // Нет выбранного существующего варианта — создаём новую конфигурацию в конфигураторе
+            openConfiguratorForNewOrderLine(orderId, productId, quantity);
+            restoreAddControls();
+            return null;
         }
-        var configuration = { product_id: productId, parameters: parameters, components: components };
-        return apiRequest('/api/configuration/check/', 'POST', configuration).then(function (result) {
-            if (!result.valid) throw new Error('Конфигурация не прошла проверку');
-            return apiRequest('/api/configuration/variants/', 'POST', configuration);
+        return apiRequest('/api/orders/' + orderId + '/lines/', 'POST', {
+            product_id: productId, quantity: quantity, variant_id: null
+        }).then(loadOrderDetail).then(loadConfigTemplates).then(function () {
+            showMessage('Позиция добавлена в заказ');
         });
-    }).then(function (variant) {
-        return apiRequest('/api/orders/' + orderId + '/lines/', 'POST', { product_id: productId, quantity: quantity, variant_id: variant ? variant.id : null });
-    }).then(loadOrderDetail).then(loadConfigTemplates).then(function () {
-        showMessage('Позиция добавлена в заказ');
     }).catch(function (error) {
         showMessage(error.message, 'error');
     }).then(function () {
-        productSelect.disabled = false;
-        addButton.disabled = !configState.orderVariantsReady;
+        restoreAddControls();
     });
 });
 function printOrder(order) {
@@ -2051,6 +2471,34 @@ function printOrder(order) {
 }
 
 document.getElementById('orderLines').addEventListener('click', function (e) {
+    var confirmBtn = e.target.closest('[data-confirm-order]');
+    if (confirmBtn) {
+        if (confirmBtn.disabled) return;
+        var confirmOrderId = Number(confirmBtn.dataset.confirmOrder);
+        if (!confirm('Подтвердить заказ? После подтверждения изменения будут недоступны для обычных пользователей.')) return;
+        confirmBtn.disabled = true;
+        apiRequest('/api/orders/' + confirmOrderId + '/confirm/', 'POST', {}).then(function (order) {
+            showMessage('Заказ подтверждён и переведён в процесс');
+            configState.currentOrder = order;
+            if (configState.orderId === confirmOrderId) loadOrderDetail();
+            return loadOrders();
+        }).catch(function (error) {
+            confirmBtn.disabled = false;
+            showMessage(error.message, 'error');
+        });
+        return;
+    }
+    var editVariantBtn = e.target.closest('[data-edit-line-variant]');
+    if (editVariantBtn) {
+        if (editVariantBtn.disabled) return;
+        openConfiguratorForOrderLine(
+            configState.orderId,
+            Number(editVariantBtn.dataset.editLineVariant),
+            Number(editVariantBtn.dataset.productId),
+            editVariantBtn.dataset.variantId ? Number(editVariantBtn.dataset.variantId) : null
+        );
+        return;
+    }
     if (e.target.matches('[data-print-order]')) {
         apiRequest('/api/orders/' + configState.orderId + '/').then(printOrder).catch(function (error) { showMessage(error.message, 'error'); });
         return;
@@ -2061,7 +2509,9 @@ document.getElementById('orderLines').addEventListener('click', function (e) {
         if (!order || !confirm('Удалить заказ «' + order.number + '» вместе со всеми позициями? Варианты исполнения останутся.')) return;
         apiRequest('/api/orders/' + orderId + '/', 'DELETE').then(function () {
             configState.orderId = null;
+            configState.currentOrder = null;
             document.getElementById('orderLines').innerHTML = '';
+            updateOrderControlsLocked(null);
             showMessage('Заказ удалён');
             loadOrders();
             loadNextOrderNumber();
@@ -2078,6 +2528,11 @@ document.getElementById('orderLines').addEventListener('click', function (e) {
 
 document.getElementById('orderLines').addEventListener('change', function (e) {
     if (!e.target.matches('[data-quantity]')) return;
+    if (orderIsLocked(configState.currentOrder)) {
+        showMessage('Заказ в процессе — изменения доступны только суперпользователю', 'error');
+        loadOrderDetail();
+        return;
+    }
     var quantity = Number(e.target.value);
     var lineId = Number(e.target.dataset.quantity);
     if (!Number.isSafeInteger(quantity) || quantity < 1) {

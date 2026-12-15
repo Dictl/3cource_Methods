@@ -951,6 +951,20 @@ BEGIN
     SELECT v_id, e.component_id, e.position_no, e.quantity, e.per_quantity, e.unit_id, TRUE
     FROM bom_effective(p_id_base) e;
 
+    -- Характеристики (перечисления) базового изделия наследуются модификацией
+    INSERT INTO product_attribute_value (product_id, enum_value_id)
+    SELECT v_id, pav.enum_value_id
+    FROM product_attribute_value pav
+    WHERE pav.product_id = p_id_base;
+
+    -- Значения параметров базового изделия тоже копируются как начальные
+    INSERT INTO product_parameter_value (product_id, parameter_definition_id,
+                                         value_str, value_int, value_real, value_enum_id)
+    SELECT v_id, ppv.parameter_definition_id,
+           ppv.value_str, ppv.value_int, ppv.value_real, ppv.value_enum_id
+    FROM product_parameter_value ppv
+    WHERE ppv.product_id = p_id_base;
+
     RETURN v_id;
 END;
 $$ LANGUAGE plpgsql;
@@ -2386,6 +2400,8 @@ CREATE TABLE customer_order (
          length(regexp_replace(contact_info, '[^0-9]', '', 'g')) BETWEEN 10 AND 15)
     ),
     due_date DATE NOT NULL,
+    status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'in_progress')),
+    user_id INTEGER,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -4516,9 +4532,107 @@ CREATE TRIGGER trg_sync_constraint_function
     FOR EACH ROW EXECUTE FUNCTION sync_constraint_definition_trigger();
 -- CONFIGURATION_V17_END
 
+-- CONFIGURATION_V18_BEGIN
+-- Синхронизируем счётчики id перед копированием строк в таблицы характеристик/параметров
+SELECT setval(pg_get_serial_sequence('product_attribute_value', 'id'),
+              COALESCE((SELECT MAX(id) FROM product_attribute_value), 1), true);
+SELECT setval(pg_get_serial_sequence('product_parameter_value', 'id'),
+              COALESCE((SELECT MAX(id) FROM product_parameter_value), 1), true);
+
+-- «Структура» переносится с класса «Варёные» на корень «Колбасное изделие»:
+-- так перечисление наследуется всеми ветками классификатора колбасных изделий,
+-- включая «Цельномышечные» → «Карбонат».
+UPDATE enum_definition
+SET classifier_node_id = (SELECT id FROM classifier_node WHERE name = 'Колбасное изделие')
+WHERE description = 'Структура'
+  AND EXISTS (SELECT 1 FROM classifier_node WHERE name = 'Колбасное изделие')
+  AND classifier_node_id <> (SELECT id FROM classifier_node WHERE name = 'Колбасное изделие');
+
+-- CREATE_MODIFICATION теперь копирует и характеристики/значения параметров базового изделия.
+CREATE OR REPLACE FUNCTION create_modification(p_id_base INTEGER, p_name VARCHAR, p_designation VARCHAR DEFAULT NULL)
+RETURNS INTEGER AS $$
+DECLARE
+    v_base  product%ROWTYPE;
+    v_id    INTEGER;
+BEGIN
+    SELECT * INTO v_base FROM product WHERE id = p_id_base;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Нет базового изделия %', p_id_base;
+    END IF;
+
+    INSERT INTO product (classifier_node_id, sku, name, price, supplier, weight_gram,
+                         designation, product_type_code, unit_id, base_product_id)
+    VALUES (v_base.classifier_node_id, NULL, p_name, v_base.price, v_base.supplier, v_base.weight_gram,
+            p_designation, v_base.product_type_code, v_base.unit_id, p_id_base)
+    RETURNING id INTO v_id;
+
+    PERFORM register_change(v_id, format('Создана модификация изделия %s «%s»', p_id_base, v_base.name));
+
+    INSERT INTO bom_item (parent_product_id, component_id, position_no, quantity, per_quantity, unit_id, is_base)
+    SELECT v_id, e.component_id, e.position_no, e.quantity, e.per_quantity, e.unit_id, TRUE
+    FROM bom_effective(p_id_base) e;
+
+    -- Характеристики (перечисления) базового изделия наследуются модификацией
+    INSERT INTO product_attribute_value (product_id, enum_value_id)
+    SELECT v_id, pav.enum_value_id
+    FROM product_attribute_value pav
+    WHERE pav.product_id = p_id_base;
+
+    -- Значения параметров базового изделия тоже копируются как начальные
+    INSERT INTO product_parameter_value (product_id, parameter_definition_id,
+                                         value_str, value_int, value_real, value_enum_id)
+    SELECT v_id, ppv.parameter_definition_id,
+           ppv.value_str, ppv.value_int, ppv.value_real, ppv.value_enum_id
+    FROM product_parameter_value ppv
+    WHERE ppv.product_id = p_id_base;
+
+    RETURN v_id;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Уже созданные модификации догоняем: копируем характеристики и параметры базовых изделий.
+INSERT INTO product_attribute_value (product_id, enum_value_id)
+SELECT m.id, pav.enum_value_id
+FROM product m
+JOIN product_attribute_value pav ON pav.product_id = m.base_product_id
+WHERE m.base_product_id IS NOT NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM product_attribute_value x
+      WHERE x.product_id = m.id AND x.enum_value_id = pav.enum_value_id
+  );
+
+INSERT INTO product_parameter_value (product_id, parameter_definition_id,
+                                     value_str, value_int, value_real, value_enum_id)
+SELECT m.id, ppv.parameter_definition_id,
+       ppv.value_str, ppv.value_int, ppv.value_real, ppv.value_enum_id
+FROM product m
+JOIN product_parameter_value ppv ON ppv.product_id = m.base_product_id
+WHERE m.base_product_id IS NOT NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM product_parameter_value x
+      WHERE x.product_id = m.id AND x.parameter_definition_id = ppv.parameter_definition_id
+  );
+-- CONFIGURATION_V18_END
+
+-- ORDERS_V19_BEGIN
+-- Статус заказа: new — новый, in_progress — подтверждён и в процессе
+ALTER TABLE customer_order ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'new';
+ALTER TABLE customer_order DROP CONSTRAINT IF EXISTS customer_order_status_check;
+ALTER TABLE customer_order ADD CONSTRAINT customer_order_status_check
+    CHECK (status IN ('new', 'in_progress'));
+-- ORDERS_V19_END
+
+-- ORDERS_V20_BEGIN
+-- Владелец заказа (обычный пользователь видит только свои заказы)
+ALTER TABLE customer_order ADD COLUMN IF NOT EXISTS user_id INTEGER;
+CREATE INDEX IF NOT EXISTS customer_order_user_id_idx ON customer_order(user_id);
+-- ORDERS_V20_END
+
+
 -- Отметка для bootstrap: все объекты и начальные данные уже загружены.
 CREATE TABLE schema_version (
     version INTEGER NOT NULL
 );
 
-INSERT INTO schema_version (version) VALUES (17);
+INSERT INTO schema_version (version) VALUES (20);

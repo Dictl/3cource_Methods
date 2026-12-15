@@ -83,6 +83,7 @@ urlpatterns = [
     path('bom/<int:product_id>/calc-by-class/', api_views.api_bom_calc_by_class, name='api_bom_calc_by_class'),
     path('bom/<int:product_id>/changes/', api_views.api_bom_changes, name='api_bom_changes'),
     path('bom/<int:product_id>/change-log/', api_views.api_bom_change_log, name='api_bom_change_log'),
+    path('bom/<int:product_id>/relations/', api_views.api_bom_product_relations, name='api_bom_product_relations'),
     path('bom/modifications/create/', api_views.api_create_modification, name='api_create_modification'),
     path('bom/changes/register/', api_views.api_register_change, name='api_register_change'),
 
@@ -129,6 +130,7 @@ urlpatterns += [
     path('orders/create/', api_views.api_create_order, name='api_create_order'),
     path('orders/<int:order_id>/', api_views.api_order_detail, name='api_order_detail'),
     path('orders/<int:order_id>/lines/', api_views.api_order_lines, name='api_order_lines'),
+    path('orders/<int:order_id>/confirm/', api_views.api_confirm_order, name='api_confirm_order'),
     path('orders/lines/<int:line_id>/', api_views.api_order_line_detail, name='api_order_line_detail'),
     path('routes/products/', api_views.api_routable_products, name='api_routable_products'),
     path('routes/', api_views.api_routes, name='api_routes'),
